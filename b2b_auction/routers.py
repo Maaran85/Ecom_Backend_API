@@ -28,8 +28,24 @@ async def get_current_dealer(user: User = Depends(get_current_active_user), db: 
         raise HTTPException(status_code=403, detail="Dealer profile not found")
     return dealer
 
-async def get_current_partner(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    if user.role not in [UserRole.ADMIN, UserRole.SUPER_ADMIN]:
+async def get_current_partner(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> Optional[Partner]:
+    partner_roles = [
+        UserRole.PARTNER_CATALOG_MANAGER,
+        UserRole.PARTNER_HELPDESK_MANAGER,
+        UserRole.PARTNER_SUPPORT_MANAGER,
+        UserRole.PARTNER_BACKOFFICE,
+        UserRole.PARTNER_FINANCE_SPECIALIST,
+        UserRole.PARTNER_LOGISTICS_SPECIALIST,
+        UserRole.PARTNER_TECH_SUPPORT,
+        UserRole.PARTNER_HELPDESK_OPERATOR,
+        UserRole.PARTNER_HELPDESK_SUPERVISOR,
+    ]
+    is_partner_or_admin = (
+        user.role in [UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.ADMIN_USER]
+        or (user.partner_id is not None)
+        or (user.role in partner_roles)
+    )
+    if not is_partner_or_admin:
         raise HTTPException(status_code=403, detail="Only Partners or Admins can perform this action")
     if user.partner_id:
         from sqlalchemy.future import select
@@ -169,7 +185,7 @@ async def finalize_auction(
     auction_id: UUID,
     partner_id: int = Query(None, description="Required for Admins to specify which partner"),
     db: AsyncSession = Depends(get_db),
-    current_partner: Partner = Depends(get_current_partner),
+    current_partner: Optional[Partner] = Depends(get_current_partner),
     user: User = Depends(get_current_user)
 ):
     """Finalize auction and generate B2B orders."""
@@ -189,7 +205,7 @@ product_router = APIRouter(
 @product_router.post("/upload-image", response_model=dict)
 async def upload_b2b_product_image(
     file: UploadFile = File(...),
-    current_partner: Partner = Depends(get_current_partner)
+    current_partner: Optional[Partner] = Depends(get_current_partner)
 ):
     """Upload B2B product image"""
     path = await UploadService.upload_image(file, "b2b_products")
@@ -215,7 +231,7 @@ async def create_b2b_product(
     product_in: schemas.B2BProductCreate,
     partner_id: int = Query(None, description="Required for Admins to specify which partner"),
     db: AsyncSession = Depends(get_db),
-    current_partner: Partner = Depends(get_current_partner),
+    current_partner: Optional[Partner] = Depends(get_current_partner),
     user: User = Depends(get_current_user)
 ):
     """Create a B2B product (Partner or Admin)"""
@@ -231,7 +247,7 @@ async def update_b2b_product(
     product_in: schemas.B2BProductUpdate,
     partner_id: int = Query(None, description="Required for Admins to specify which partner"),
     db: AsyncSession = Depends(get_db),
-    current_partner: Partner = Depends(get_current_partner),
+    current_partner: Optional[Partner] = Depends(get_current_partner),
     user: User = Depends(get_current_user)
 ):
     """Update a B2B product"""
@@ -246,7 +262,7 @@ async def delete_b2b_product(
     product_id: UUID,
     partner_id: int = Query(None, description="Required for Admins to specify which partner"),
     db: AsyncSession = Depends(get_db),
-    current_partner: Partner = Depends(get_current_partner),
+    current_partner: Optional[Partner] = Depends(get_current_partner),
     user: User = Depends(get_current_user)
 ):
     """Delete a B2B product"""
@@ -270,7 +286,7 @@ async def list_partner_b2b_orders(
     limit: int = 100,
     partner_id: int = Query(None, description="Required for Admins"),
     db: AsyncSession = Depends(get_db),
-    current_partner: Partner = Depends(get_current_partner),
+    current_partner: Optional[Partner] = Depends(get_current_partner),
     user: User = Depends(get_current_user)
 ):
     p_id = current_partner.id if current_partner else partner_id
@@ -318,7 +334,7 @@ async def dispatch_b2b_order(
     update_in: schemas.B2BOrderUpdate,
     partner_id: int = Query(None, description="Required for Admins"),
     db: AsyncSession = Depends(get_db),
-    current_partner: Partner = Depends(get_current_partner),
+    current_partner: Optional[Partner] = Depends(get_current_partner),
     user: User = Depends(get_current_user)
 ):
     p_id = current_partner.id if current_partner else partner_id

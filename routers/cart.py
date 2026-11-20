@@ -395,7 +395,7 @@ async def create_order(
         if not product.dealer or not product.dealer.is_active or product.dealer.access_status != 'active' or getattr(product.dealer, 'is_deleted', False):
             raise HTTPException(status_code=400, detail="The seller for this product is currently inactive.")
 
-        # Check stock
+        # Check stock (accounting for active/published auction ring-fencing)
         target_variant = None
         if order_request.variant_id:
             target_variant = next((v for v in (product.children or []) if v.id == order_request.variant_id), None)
@@ -404,11 +404,20 @@ async def create_order(
                 target_variant = res_v.scalar_one_or_none()
             if not target_variant:
                 raise HTTPException(status_code=404, detail="Selected variant not found.")
-            if target_variant.stock < qty:
-                raise HTTPException(status_code=400, detail=f"Not enough stock for {product.name}")
+            target_id = target_variant.id
         else:
-            if product.stock < qty:
-                raise HTTPException(status_code=400, detail=f"Not enough stock for {product.name}")
+            target_id = product.id
+
+        from services.auction_service import AuctionService
+        _, _, avail_stock = await AuctionService.get_available_uncommitted_inventory(
+            db=db,
+            product_id=target_id,
+        )
+        if avail_stock < qty:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Not enough stock for {product.name}. Available after auction reservations: {avail_stock}, requested: {qty}"
+            )
 
         # Validate delivery address serviceability
         if shipping_address and shipping_address.pincode:
@@ -566,12 +575,21 @@ async def create_order(
                 
                 if not variant:
                      raise HTTPException(status_code=404, detail=f"Variant {cart_item.variant_id} not found")
-                
-                if variant.stock < cart_item.quantity:
-                    raise HTTPException(status_code=400, detail=f"Not enough stock for {product.name} (Size: {variant.sizes[0] if variant.sizes else 'Unknown'})")
+                target_id = variant.id
             else:
-                if product.stock < cart_item.quantity:
-                    raise HTTPException(status_code=400, detail=f"Not enough stock for {product.name}")
+                target_id = product.id
+
+            from services.auction_service import AuctionService
+            _, _, avail_stock = await AuctionService.get_available_uncommitted_inventory(
+                db=db,
+                product_id=target_id,
+            )
+            if avail_stock < cart_item.quantity:
+                size_str = f" (Size: {variant.sizes[0]})" if (cart_item.variant_id and variant and variant.sizes) else ""
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Not enough stock for {product.name}{size_str}. Available after auction reservations: {avail_stock}, requested: {cart_item.quantity}"
+                )
 
             eff_product = variant if (variant and (variant.selling_price is not None or variant.mrp is not None or variant.dealer_price is not None)) else product
             price = float(eff_product.selling_price if eff_product.selling_price is not None else (eff_product.mrp or eff_product.dealer_price))
@@ -788,9 +806,10 @@ async def create_order(
             }
             total_delivery_charge += float(total_del_dec)
 
-    # Check total available stock across hubs in a single batched query
+    # Check total available stock across hubs in a single batched query (accounting for ring-fenced auction stock)
     if stock_updates:
         from models.inventory import ProductInventory
+        from services.auction_service import AuctionService
         target_ids = list({u["variant_id"] if u["variant_id"] else u["product_id"] for u in stock_updates})
         inv_result = await db.execute(
             select(
@@ -802,14 +821,21 @@ async def create_order(
         )
         stock_map = {row[0]: row[1] for row in inv_result.all()}
 
+        auc_committed_map = await AuctionService.get_committed_auction_stock_batch(
+            db=db,
+            product_ids=target_ids,
+        )
+
         for update_data in stock_updates:
             target_id = update_data["variant_id"] if update_data["variant_id"] else update_data["product_id"]
             qty = update_data["quantity"]
-            total_stock = stock_map.get(target_id, 0)
-            if total_stock < qty:
+            physical_stock = stock_map.get(target_id, 0)
+            committed_stock = auc_committed_map.get(target_id, 0)
+            available_stock = max(0, physical_stock - committed_stock)
+            if available_stock < qty:
                 raise HTTPException(
                     status_code=400,
-                    detail="Not enough stock available to complete this order."
+                    detail=f"Not enough stock available to complete this order. Requested: {qty}, Available: {available_stock} (Physical: {physical_stock}, Reserved in auctions: {committed_stock})"
                 )
 
     # ── Delivery Serviceability Verification ───────────────────────────────────

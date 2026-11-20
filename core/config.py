@@ -18,7 +18,11 @@ class Settings(BaseSettings):
     SMTP_PORT: Optional[int] = None
     SENDER_EMAIL: Optional[str] = None
     SENDER_PASSWORD: Optional[str] = None
-    SENDER_NAME: Optional[str] = None
+    # Razorpay Settings
+    RAZORPAY_KEY_ID: Optional[str] = None
+    RAZORPAY_KEY_SECRET: Optional[str] = None
+    RAZORPAY_WEBHOOK_SECRET: Optional[str] = None
+    ENABLE_MOCK_PAYMENTS: bool = False
 
     class Config:
         env_file = ".env"

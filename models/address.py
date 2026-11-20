@@ -32,6 +32,8 @@ class Address(Base):
     # Address metadata
     address_type = Column(SQLEnum(AddressType), default=AddressType.HOME, nullable=False)
     is_default = Column(Boolean, default=False, nullable=False)
+    company_name = Column(String(255), nullable=True)
+    gst_number = Column(String(15), nullable=True)
     
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())

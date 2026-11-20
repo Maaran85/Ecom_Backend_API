@@ -2,26 +2,26 @@
 Inventory Management Router - Stock Alerts, Movement History, Bulk Updates
 """
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, status, Query, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, and_, func
+from sqlalchemy import select, and_, or_, func
 from datetime import datetime
 from typing import Optional, List
 from uuid import UUID
 
 from core.database import get_db
-from core.permissions import get_current_active_user, require_admin
+from core.permissions import get_current_active_user, require_admin, require_partner_or_admin
 from models import User, Product, StockAlert, StockMovement, MovementType
+from models.user import UserRole
 from schemas.inventory import (
     StockAlertCreate, StockAlertUpdate, StockAlert as StockAlertSchema,
-    StockMovementResponse, BulkStockUpdateRequest, BulkStockUpdateResponse
+    StockMovementResponse, BulkStockUpdateRequest, BulkStockUpdateResponse,
+    HubStockAdd, PartnerStockInRequest, PartnerStockInResponse,
+    PartnerProductStockResponse, PartnerMovementItem, PartnerAuthorizedHubOption
 )
 from services.notification import EmailService
-from fastapi import BackgroundTasks
-
 from models.hub import DeliveryHub
 from models.inventory import ProductInventory
-from schemas.inventory import HubStockAdd
 
 router = APIRouter()
 
@@ -450,3 +450,386 @@ async def run_inventory_checks(
         "message": f"Checks completed. Triggered {len(alerts_triggered)} alerts.",
         "details": alerts_triggered
     }
+
+
+# ==================== PARTNER INVENTORY & STOCK-IN ====================
+
+@router.get("/inventory/partner/hubs", response_model=List[PartnerAuthorizedHubOption])
+async def get_partner_authorized_hubs(
+    partner_id: Optional[int] = Query(None, description="Partner ID (admin only)"),
+    current_user: User = Depends(require_partner_or_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Get authorized destination/fulfillment delivery hubs for the partner organization.
+    Authorized hubs include:
+    1. Hubs directly owned/designated by this partner (hub.partner_id == partner_id)
+    2. Hubs belonging to dealers affiliated with this partner (dealer.partner_id == partner_id)
+    3. Platform central hubs (hub.dealer_id is None and hub.partner_id is None)
+    """
+    is_admin = current_user.role in [UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.ADMIN_USER]
+    resolved_partner_id = None
+    if is_admin:
+        resolved_partner_id = partner_id
+    else:
+        resolved_partner_id = current_user.partner_id
+
+    if resolved_partner_id is not None:
+        from models.dealer import Dealer
+        query = (
+            select(DeliveryHub)
+            .outerjoin(Dealer, DeliveryHub.dealer_id == Dealer.id)
+            .where(
+                DeliveryHub.is_active == True,
+                or_(
+                    DeliveryHub.partner_id == resolved_partner_id,
+                    Dealer.partner_id == resolved_partner_id,
+                    and_(DeliveryHub.dealer_id.is_(None), DeliveryHub.partner_id.is_(None))
+                )
+            )
+        )
+    else:
+        query = select(DeliveryHub).where(DeliveryHub.is_active == True)
+
+    query = query.order_by(DeliveryHub.is_primary.desc(), DeliveryHub.name.asc())
+    res = await db.execute(query)
+    hubs = res.scalars().all()
+
+    return [
+        PartnerAuthorizedHubOption(
+            id=h.id,
+            name=h.name,
+            city=h.city,
+            state=h.state,
+            pincode=h.pincode,
+            address=h.address,
+            is_active=h.is_active,
+            partner_id=h.partner_id,
+            dealer_id=h.dealer_id,
+            is_direct_partner_hub=bool(h.partner_id and h.partner_id == resolved_partner_id),
+            is_primary=bool(getattr(h, 'is_primary', False)),
+            facility_code=f"HUB-WH-{h.id}",
+        )
+        for h in hubs
+    ]
+
+
+@router.get("/inventory/partner/canonical-warehouse", response_model=PartnerAuthorizedHubOption)
+async def get_canonical_warehouse(
+    current_user: User = Depends(require_partner_or_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Get the canonical MuliKart Central Auction Warehouse.
+    ADMIN uses this single warehouse for all platform product stock-in and Type A auctions.
+    """
+    from core.platform_resolver import get_or_create_canonical_central_warehouse
+    hub = await get_or_create_canonical_central_warehouse(db)
+    return PartnerAuthorizedHubOption(
+        id=hub.id,
+        name=hub.name,
+        city=hub.city,
+        state=hub.state,
+        pincode=hub.pincode,
+        address=hub.address,
+        is_active=hub.is_active,
+        partner_id=hub.partner_id,
+        dealer_id=hub.dealer_id,
+        is_direct_partner_hub=False,
+        is_primary=bool(getattr(hub, 'is_primary', False)),
+        facility_code=f"HUB-WH-{hub.id}",
+    )
+
+
+@router.post("/inventory/partner/stock-in", response_model=PartnerStockInResponse, status_code=status.HTTP_200_OK)
+async def partner_stock_in(
+    data: PartnerStockInRequest,
+    current_user: User = Depends(require_partner_or_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Partner or authorized Admin performs stock-in for an approved Partner-owned product at an authorized Hub.
+    - Validates strictly positive quantity (> 0)
+    - Verifies product exists, is approved, and belongs to the authenticated/specified partner
+    - Verifies destination hub exists, is active, and is authorized for this partner
+    - Atomically updates ProductInventory with row-level locks
+    - Records an auditable StockMovement
+    """
+    if data.quantity <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Quantity must be strictly greater than zero."
+        )
+
+    # 1. Resolve partner identity
+    is_admin = current_user.role in [UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.ADMIN_USER]
+    resolved_partner_id: Optional[int] = None
+
+    if not is_admin:
+        resolved_partner_id = current_user.partner_id
+        if not resolved_partner_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User is not associated with an active partner organization."
+            )
+        if data.partner_id and data.partner_id != resolved_partner_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot stock-in on behalf of another partner organization."
+            )
+    else:
+        resolved_partner_id = data.partner_id
+
+    # 2. Product verification
+    p_res = await db.execute(
+        select(Product).where(Product.id == data.product_id, Product.is_deleted == False)
+    )
+    product = p_res.scalar_one_or_none()
+    if not product:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Product not found."
+        )
+
+    if product.partner_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This product is a Dealer-owned product. Use showroom inventory endpoints for dealer products."
+        )
+
+    if resolved_partner_id is None and is_admin:
+        resolved_partner_id = product.partner_id
+
+    if product.partner_id != resolved_partner_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Product does not belong to this partner organization."
+        )
+
+    if not product.is_approved:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot stock-in unapproved product. Product must be approved first."
+        )
+
+    # 3. Hub verification
+    from core.platform_resolver import (
+        get_or_create_canonical_mulikart_partner,
+        get_or_create_canonical_central_warehouse,
+    )
+    canonical_partner = await get_or_create_canonical_mulikart_partner(db)
+    is_mulikart_product = (product.partner_id == canonical_partner.id)
+
+    if is_mulikart_product:
+        # Enforce canonical Central Auction Warehouse for all MuliKart platform products
+        canonical_hub = await get_or_create_canonical_central_warehouse(db)
+        if data.hub_id and data.hub_id != canonical_hub.id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"MuliKart platform products must be stocked into the canonical Central Auction Warehouse #{canonical_hub.id} ('{canonical_hub.name}'). Hub #{data.hub_id} is not permitted."
+            )
+        hub = canonical_hub
+    else:
+        h_res = await db.execute(
+            select(DeliveryHub).where(DeliveryHub.id == data.hub_id)
+        )
+        hub = h_res.scalar_one_or_none()
+        if not hub or not hub.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Delivery hub #{data.hub_id} not found or inactive."
+            )
+
+        # Check hub authorization
+        if hub.partner_id is not None and hub.partner_id != resolved_partner_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Delivery hub is not authorized for this partner organization."
+            )
+        if hub.dealer_id is not None:
+            from models.dealer import Dealer
+            d_res = await db.execute(select(Dealer).where(Dealer.id == hub.dealer_id))
+            dealer = d_res.scalar_one_or_none()
+            if dealer and dealer.partner_id is not None and dealer.partner_id != resolved_partner_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Delivery hub belongs to a dealer affiliated with another partner organization."
+                )
+
+    # 4. Atomic ProductInventory update with row lock
+    inv_res = await db.execute(
+        select(ProductInventory)
+        .where(ProductInventory.product_id == product.id, ProductInventory.hub_id == hub.id)
+        .with_for_update()
+    )
+    inv = inv_res.scalar_one_or_none()
+
+    stock_before = inv.stock if inv else 0
+    stock_after = stock_before + data.quantity
+
+    if not inv:
+        inv = ProductInventory(
+            product_id=product.id,
+            hub_id=hub.id,
+            stock=stock_after
+        )
+        db.add(inv)
+    else:
+        inv.stock = stock_after
+
+    product.stock = (product.stock or 0) + data.quantity
+
+    # 5. Audit Trail StockMovement
+    movement = StockMovement(
+        product_id=product.id,
+        hub_id=hub.id,
+        movement_type=MovementType.RESTOCK,
+        quantity=data.quantity,
+        stock_before=stock_before,
+        stock_after=stock_after,
+        reference_type=data.reference_type or "partner_stock_in",
+        reference_id=int(data.reference_id) if (data.reference_id and str(data.reference_id).isdigit()) else None,
+        notes=data.notes or f"Partner stock-in by user #{current_user.id} ({current_user.email})",
+        user_id=current_user.id,
+    )
+    db.add(movement)
+    await db.commit()
+    await db.refresh(movement)
+
+    return PartnerStockInResponse(
+        success=True,
+        message="Stock received and updated successfully.",
+        product_id=product.id,
+        product_name=product.name,
+        hub_id=hub.id,
+        hub_name=hub.name,
+        quantity_added=data.quantity,
+        stock_before=stock_before,
+        stock_after=stock_after,
+        movement_id=movement.id,
+        created_at=movement.created_at or datetime.now()
+    )
+
+
+@router.get("/inventory/partner/product-stock", response_model=PartnerProductStockResponse)
+async def get_partner_product_stock(
+    product_id: UUID = Query(..., description="Product ID"),
+    hub_id: Optional[int] = Query(None, description="Optional Hub ID"),
+    current_user: User = Depends(require_partner_or_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Get live physical, committed (auction ring-fenced), and uncommitted available stock
+    for a Partner-owned product, optionally filtered by Hub.
+    """
+    from services.auction_service import AuctionService
+
+    is_admin = current_user.role in [UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.ADMIN_USER]
+    resolved_partner_id = current_user.partner_id if not is_admin else None
+
+    # Verify product
+    p_res = await db.execute(
+        select(Product).where(Product.id == product_id, Product.is_deleted == False)
+    )
+    product = p_res.scalar_one_or_none()
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found.")
+
+    if not is_admin and product.partner_id != resolved_partner_id:
+        raise HTTPException(status_code=403, detail="Product does not belong to your partner organization.")
+
+    physical_stock, committed_stock, available_stock = await AuctionService.get_available_uncommitted_inventory(
+        db=db,
+        product_id=product.id,
+        hub_id=hub_id,
+        for_update=False
+    )
+
+    hub_name = None
+    if hub_id is not None:
+        h_res = await db.execute(select(DeliveryHub.name).where(DeliveryHub.id == hub_id))
+        hub_name = h_res.scalar_one_or_none()
+
+    # Get breakdown across all hubs holding stock
+    all_inv_res = await db.execute(
+        select(ProductInventory, DeliveryHub.name)
+        .join(DeliveryHub, ProductInventory.hub_id == DeliveryHub.id)
+        .where(ProductInventory.product_id == product.id)
+    )
+    breakdown = []
+    for inv_row, h_name in all_inv_res.all():
+        h_committed = await AuctionService.get_committed_auction_stock(db, product.id, hub_id=inv_row.hub_id)
+        breakdown.append({
+            "hub_id": inv_row.hub_id,
+            "hub_name": h_name,
+            "physical_stock": inv_row.stock,
+            "committed_stock": h_committed,
+            "available_stock": max(0, inv_row.stock - h_committed)
+        })
+
+    return PartnerProductStockResponse(
+        product_id=product.id,
+        product_name=product.name,
+        hub_id=hub_id,
+        hub_name=hub_name,
+        physical_stock=physical_stock,
+        committed_stock=committed_stock,
+        available_stock=available_stock,
+        hub_breakdown=breakdown
+    )
+
+
+@router.get("/inventory/partner/movements", response_model=List[PartnerMovementItem])
+async def get_partner_stock_movements(
+    product_id: Optional[UUID] = Query(None, description="Optional filter by product"),
+    hub_id: Optional[int] = Query(None, description="Optional filter by hub"),
+    limit: int = Query(50, ge=1, le=100),
+    skip: int = Query(0, ge=0),
+    current_user: User = Depends(require_partner_or_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Get stock movement history for partner-owned products.
+    """
+    is_admin = current_user.role in [UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.ADMIN_USER]
+    resolved_partner_id = current_user.partner_id if not is_admin else None
+
+    query = (
+        select(StockMovement, Product.name.label("product_name"), DeliveryHub.name.label("hub_name"))
+        .join(Product, StockMovement.product_id == Product.id)
+        .outerjoin(DeliveryHub, StockMovement.hub_id == DeliveryHub.id)
+        .where(Product.is_deleted == False)
+    )
+
+    if not is_admin and resolved_partner_id:
+        query = query.where(Product.partner_id == resolved_partner_id)
+
+    if product_id:
+        query = query.where(StockMovement.product_id == product_id)
+    if hub_id:
+        query = query.where(StockMovement.hub_id == hub_id)
+
+    query = query.order_by(StockMovement.created_at.desc()).offset(skip).limit(limit)
+
+    res = await db.execute(query)
+    rows = res.all()
+
+    movements = []
+    for mv, p_name, h_name in rows:
+        m_type_val = mv.movement_type.value if hasattr(mv.movement_type, "value") else str(mv.movement_type)
+        movements.append(PartnerMovementItem(
+            id=mv.id,
+            product_id=mv.product_id,
+            product_name=p_name,
+            hub_id=mv.hub_id,
+            hub_name=h_name,
+            movement_type=m_type_val,
+            quantity=mv.quantity,
+            stock_before=mv.stock_before,
+            stock_after=mv.stock_after,
+            reference_type=mv.reference_type,
+            notes=mv.notes,
+            created_at=mv.created_at or datetime.now()
+        ))
+
+    return movements

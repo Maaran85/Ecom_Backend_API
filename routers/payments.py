@@ -2,18 +2,25 @@
 Mock Payment Integration Router
 Simulates payment gateway for testing and development
 """
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
-from datetime import datetime
+from datetime import datetime, timezone
+from decimal import Decimal
 import uuid
 import random
+import json
+import logging
 
 from core.database import get_db
 from core.permissions import get_current_active_user, require_admin
 from models import User, CustomerUser, Order, Payment, PaymentWebhook, Product, CartItem, Coupon, CouponUsage
 from models.payment import PaymentMethod, PaymentStatus
 from models.cart import OrderStatus
+from models.auction import UnifiedAuctionRegistration, RegistrationStatus, DepositPaymentStatus
+from services.razorpay_service import RazorpayService
+
+logger = logging.getLogger(__name__)
 from schemas.payment import (
     PaymentInitiateRequest,
     PaymentResponse,
@@ -672,3 +679,148 @@ async def verify_razorpay_payment(
         message="Payment verified and order confirmed",
         completed_at=payment.completed_at
     )
+
+
+# ==================== UNIFIED RAZORPAY WEBHOOK HANDLER ====================
+
+@router.post("/razorpay/webhook")
+async def handle_razorpay_webhook(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Unified Razorpay webhook endpoint.
+    Cryptographically verifies the Razorpay webhook signature, ensures idempotent event processing,
+    and atomically updates Payment and UnifiedAuctionRegistration/Order records with row-level locking.
+    """
+    raw_body = await request.body()
+    signature = request.headers.get("X-Razorpay-Signature") or request.headers.get("x-razorpay-signature")
+    if not signature:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Missing X-Razorpay-Signature webhook header",
+        )
+
+    # 1. Cryptographic HMAC-SHA256 signature verification
+    is_valid = await RazorpayService.verify_webhook_signature(db, raw_body, signature)
+    if not is_valid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid Razorpay webhook signature",
+        )
+
+    # 2. Parse JSON payload
+    try:
+        data = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Malformed JSON in webhook body",
+        )
+
+    event_id = request.headers.get("X-Razorpay-Event-Id") or data.get("event_id")
+    event_type = data.get("event")
+
+    # 3. Duplicate event check (database uniqueness / idempotency)
+    if event_id:
+        existing_hook = await db.execute(
+            select(PaymentWebhook).where(PaymentWebhook.event_id == event_id)
+        )
+        if existing_hook.scalar_one_or_none():
+            logger.info(f"Duplicate webhook event {event_id} received. Skipping processing.")
+            return {"status": "already_processed", "event_id": event_id}
+
+    # 4. Extract entity details
+    payload_entity = data.get("payload", {})
+    payment_entity = payload_entity.get("payment", {}).get("entity", {})
+    order_entity = payload_entity.get("order", {}).get("entity", {})
+
+    gateway_payment_id = payment_entity.get("id")
+    gateway_order_id = payment_entity.get("order_id") or order_entity.get("id")
+
+    if not gateway_order_id and not gateway_payment_id:
+        logger.warning(f"Webhook event {event_type} contained neither order_id nor payment_id")
+        return {"status": "ignored", "reason": "No order or payment identifier in payload"}
+
+    # 5. Row-level locked payment query
+    query = select(Payment).with_for_update()
+    if gateway_order_id:
+        query = query.where(Payment.gateway_order_id == gateway_order_id)
+    else:
+        query = query.where(Payment.transaction_id == gateway_payment_id)
+
+    res = await db.execute(query)
+    payment = res.scalar_one_or_none()
+
+    if not payment:
+        logger.warning(
+            f"No local payment found matching gateway order {gateway_order_id} or txn {gateway_payment_id}"
+        )
+        return {"status": "ignored", "reason": "Payment record not found"}
+
+    # 6. Process based on event type
+    if event_type in ["payment.captured", "order.paid"]:
+        # Safeguard 1: Validate webhook payment amount and currency against stored payment
+        webhook_amount_paise = payment_entity.get("amount")
+        webhook_currency = payment_entity.get("currency")
+        expected_paise = int((Decimal(str(payment.amount)) * Decimal("100")).to_integral_value())
+
+        if webhook_amount_paise is not None and int(webhook_amount_paise) != expected_paise:
+            logger.warning(
+                f"Webhook amount mismatch for payment #{payment.id}: expected {expected_paise} paise, received {webhook_amount_paise} paise"
+            )
+            return {"status": "ignored", "reason": "Payment amount mismatch"}
+
+        if webhook_currency and payment.currency and webhook_currency.upper() != payment.currency.upper():
+            logger.warning(
+                f"Webhook currency mismatch for payment #{payment.id}: expected {payment.currency}, received {webhook_currency}"
+            )
+            return {"status": "ignored", "reason": "Payment currency mismatch"}
+
+        payment.status = PaymentStatus.SUCCESS
+        if gateway_payment_id:
+            payment.transaction_id = gateway_payment_id
+        payment.completed_at = datetime.now(timezone.utc)
+
+        # Handle auction deposit registration update
+        if payment.auction_registration_id:
+            reg_res = await db.execute(
+                select(UnifiedAuctionRegistration)
+                .where(UnifiedAuctionRegistration.id == payment.auction_registration_id)
+                .with_for_update()
+            )
+            reg = reg_res.scalar_one_or_none()
+            if reg:
+                reg.deposit_status = DepositPaymentStatus.PAID
+                reg.registration_status = RegistrationStatus.CONFIRMED
+                reg.total_deposit_paid = Decimal(str(payment.amount))
+
+        # Handle standard order update
+        elif payment.order_id:
+            order_res = await db.execute(
+                select(Order).where(Order.id == payment.order_id)
+            )
+            ord_obj = order_res.scalar_one_or_none()
+            if ord_obj:
+                ord_obj.status = OrderStatus.ORDER_PLACED
+                for item in ord_obj.items:
+                    item.payment_status = "paid"
+
+    elif event_type == "payment.failed":
+        # Safeguard 2: Do not overwrite a payment already marked SUCCESS
+        if payment.status != PaymentStatus.SUCCESS:
+            payment.status = PaymentStatus.FAILED
+            payment.failure_reason = payment_entity.get("error_description", "Payment failed at gateway")
+
+    # 7. Record webhook audit trail
+    webhook_log = PaymentWebhook(
+        event_id=event_id,
+        payment_id=payment.id,
+        event_type=event_type,
+        payload=data,
+        processed=True,
+    )
+    db.add(webhook_log)
+
+    await db.commit()
+    return {"status": "success", "event_id": event_id, "payment_status": payment.status.value}

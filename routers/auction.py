@@ -1,0 +1,543 @@
+from uuid import UUID
+from typing import List, Optional, Any
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from core.database import get_db
+from core.permissions import get_current_active_user, get_current_user_optional
+from models.user import User
+from models.auction import AuctionType, AuctionStatus, RegistrationStatus
+from schemas.auction import (
+    AuctionCreate,
+    AuctionUpdate,
+    AuctionCancelRequest,
+    AuctionListItemResponse,
+    AuctionDetailResponse,
+    RegistrationOptionsResponse,
+    AuctionRegistrationCreate,
+    AuctionRegistrationResponse,
+    AuctionRegistrationPaymentVerify,
+    CreatorRegistrationListItem,
+    PaymentIntentInfo,
+    BidderTypeEnum,
+    DepositPaymentStatusEnum,
+    RegistrationStatusEnum,
+    AuctionBidCreate,
+    AuctionBidResponse,
+    MyBidAllocationResponse,
+    PublicAuctionLiveStateResponse,
+    CreatorBidListItem,
+    CreatorAllocationSnapshotResponse,
+    CreatorAuctionResultResponse,
+)
+from services.auction_service import AuctionService
+
+router = APIRouter(prefix="/auctions", tags=["Unified Auctions"])
+
+
+@router.post("", response_model=AuctionDetailResponse, status_code=status.HTTP_201_CREATED)
+async def create_auction(
+    data: AuctionCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """
+    Creates a new unified auction in SCHEDULED status.
+    Supports:
+    - Type A: Partner -> Dealer (creator must be Partner or Admin)
+    - Type B: Dealer -> Customer (creator must be Dealer or Admin)
+    """
+    auction = await AuctionService.create_auction(db=db, user=current_user, data=data)
+    return await AuctionService.get_auction_detail(db=db, auction_id=auction.id, current_user=current_user)
+
+
+@router.get("", response_model=List[AuctionListItemResponse])
+async def list_auctions(
+    my_auctions: bool = Query(False, description="Filter auctions owned by current user / organization"),
+    status: Optional[AuctionStatus] = Query(None, description="Filter by status (SCHEDULED, PUBLISHED, ACTIVE, CLOSED, CANCELLED)"),
+    auction_type: Optional[AuctionType] = Query(None, description="Filter by auction type"),
+    product_id: Optional[UUID] = Query(None, description="Filter by product ID"),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
+    """
+    Lists auctions.
+    - If my_auctions=True: lists creator-specific auctions across all statuses with available actions.
+    - If my_auctions=False: lists public/bidder eligible auctions (PUBLISHED, ACTIVE, CLOSED).
+    """
+    return await AuctionService.list_auctions(
+        db=db,
+        current_user=current_user,
+        my_auctions=my_auctions,
+        status_filter=status,
+        auction_type_filter=auction_type,
+        product_id_filter=product_id,
+        skip=skip,
+        limit=limit,
+    )
+
+
+@router.get("/creator/my-auctions", response_model=List[AuctionListItemResponse])
+async def list_my_auctions(
+    status: Optional[AuctionStatus] = Query(None, description="Filter by status"),
+    auction_type: Optional[AuctionType] = Query(None, description="Filter by auction type"),
+    product_id: Optional[UUID] = Query(None, description="Filter by product ID"),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """
+    Dedicated endpoint for creators to view their organization's auctions
+    with real-time registered bidder counts and permitted action controls.
+    """
+    return await AuctionService.list_auctions(
+        db=db,
+        current_user=current_user,
+        my_auctions=True,
+        status_filter=status,
+        auction_type_filter=auction_type,
+        product_id_filter=product_id,
+        skip=skip,
+        limit=limit,
+    )
+
+
+@router.get("/{auction_id}", response_model=AuctionDetailResponse)
+async def get_auction_detail(
+    auction_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
+    """
+    Returns complete auction details including product info, pricing,
+    schedules, deposit rules, and registration count.
+    Never exposes internal/private bidder data.
+    """
+    return await AuctionService.get_auction_detail(
+        db=db,
+        auction_id=auction_id,
+        current_user=current_user,
+    )
+
+
+@router.put("/{auction_id}", response_model=AuctionDetailResponse)
+async def edit_auction(
+    auction_id: UUID,
+    data: AuctionUpdate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """
+    Edits an auction.
+    Only permitted for auctions in SCHEDULED status.
+    Creator identity and ownership are strictly immutable.
+    """
+    auction = await AuctionService.edit_auction(
+        db=db,
+        auction_id=auction_id,
+        user=current_user,
+        data=data,
+    )
+    return await AuctionService.get_auction_detail(
+        db=db,
+        auction_id=auction.id,
+        current_user=current_user,
+    )
+
+
+@router.post("/{auction_id}/publish", response_model=AuctionDetailResponse)
+async def publish_auction(
+    auction_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """
+    Publishes a SCHEDULED auction.
+    Sets status to PUBLISHED and records publication timestamp.
+    Does not activate bidding prematurely.
+    """
+    auction = await AuctionService.publish_auction(
+        db=db,
+        auction_id=auction_id,
+        user=current_user,
+    )
+    return await AuctionService.get_auction_detail(
+        db=db,
+        auction_id=auction.id,
+        current_user=current_user,
+    )
+
+
+@router.post("/{auction_id}/cancel", response_model=AuctionDetailResponse)
+async def cancel_auction(
+    auction_id: UUID,
+    cancel_req: Optional[AuctionCancelRequest] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """
+    Cancels an auction in SCHEDULED or PUBLISHED status.
+    ACTIVE auctions cannot be cancelled.
+    Safely transitions registrations without deleting records.
+    """
+    reason = cancel_req.reason if cancel_req else None
+    auction = await AuctionService.cancel_auction(
+        db=db,
+        auction_id=auction_id,
+        user=current_user,
+        reason=reason,
+    )
+    return await AuctionService.get_auction_detail(
+        db=db,
+        auction_id=auction.id,
+        current_user=current_user,
+    )
+
+
+@router.post("/sync-lifecycle")
+async def sync_auction_lifecycle_endpoint(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Manually triggers lifecycle status synchronization across all
+    PUBLISHED and ACTIVE auctions.
+    """
+    transitioned = await AuctionService.sync_all_active_auctions(db=db)
+    return {"status": "ok", "transitioned_count": transitioned}
+
+
+def build_registration_response(reg, payment=None) -> AuctionRegistrationResponse:
+    payment_intent = None
+    if payment and reg.registration_status == RegistrationStatus.PENDING:
+        from decimal import Decimal, ROUND_HALF_UP
+        amount_dec = Decimal(str(payment.amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        amount_paise = int((amount_dec * Decimal("100")).to_integral_value())
+        payment_intent = PaymentIntentInfo(
+            payment_id=payment.id,
+            transaction_id=payment.transaction_id,
+            amount=float(payment.amount),
+            amount_paise=amount_paise,
+            currency=payment.currency or "INR",
+            gateway=payment.payment_gateway,
+            payment_url=f"/mock-payment/{payment.id}",
+            razorpay_order_id=payment.gateway_order_id or f"order_{payment.transaction_id}",
+            key_id=getattr(payment, "_checkout_key_id", None) or "rzp_test_mockkey12345",
+        )
+
+    return AuctionRegistrationResponse(
+        id=reg.id,
+        auction_id=reg.auction_id,
+        bidder_type=BidderTypeEnum(reg.bidder_type.value),
+        bidder_user_id=reg.bidder_user_id,
+        customer_id=reg.customer_id,
+        dealer_id=reg.dealer_id,
+        requested_qty=reg.requested_qty,
+        bid_for=reg.bid_for.value if reg.bid_for else None,
+        company_name=reg.company_name,
+        gst_number=reg.gst_number,
+        delivery_address_id=reg.delivery_address_id,
+        delivery_hub_id=reg.delivery_hub_id,
+        deposit_amount=float(reg.deposit_amount or 0.0),
+        gst_amount=float(reg.gst_amount or 0.0),
+        total_deposit_paid=float(reg.total_deposit_paid or 0.0),
+        deposit_status=DepositPaymentStatusEnum(reg.deposit_status.value),
+        registration_status=RegistrationStatusEnum(reg.registration_status.value),
+        payment_id=reg.payment_id,
+        created_at=reg.created_at,
+        payment_intent=payment_intent,
+    )
+
+
+@router.get("/creator/{auction_id}/registrations", response_model=List[CreatorRegistrationListItem])
+async def list_creator_registrations(
+    auction_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    """
+    Creator-only endpoint: Lists registered bidders for an auction with
+    masked customer identities and organization data isolation.
+    """
+    return await AuctionService.list_auction_registrations_for_creator(
+        db=db,
+        auction_id=auction_id,
+        current_user=current_user,
+    )
+
+
+@router.get("/creator/{auction_id}/bids", response_model=List[CreatorBidListItem])
+async def list_creator_bids(
+    auction_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    """
+    Creator-only endpoint: Lists all bids (active and outbid) submitted for an auction,
+    with anonymized customer identities and full bid quantities.
+    """
+    return await AuctionService.list_creator_bids(
+        db=db,
+        auction_id=auction_id,
+        current_user=current_user,
+    )
+
+
+@router.get("/creator/{auction_id}/snapshots", response_model=List[CreatorAllocationSnapshotResponse])
+async def list_creator_allocation_snapshots(
+    auction_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    """
+    Creator-only endpoint: Lists historical allocation snapshots for auditing dynamic allotment progression.
+    """
+    return await AuctionService.list_creator_allocation_snapshots(
+        db=db,
+        auction_id=auction_id,
+        current_user=current_user,
+    )
+
+
+@router.get("/creator/{auction_id}/results", response_model=CreatorAuctionResultResponse)
+async def get_creator_auction_results(
+    auction_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    """
+    Creator-only endpoint: Returns detailed outcome summary of an auction
+    including bidder names, winning quantities, bid amounts, payment status,
+    deposit refund status, and delivery status.
+    """
+    return await AuctionService.get_creator_auction_results(
+        db=db,
+        auction_id=auction_id,
+        current_user=current_user,
+    )
+
+
+@router.post("/{auction_id}/close", response_model=AuctionDetailResponse)
+async def close_auction_endpoint(
+    auction_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    """
+    Closes an auction, finalizes winners, creates AuctionWinner records,
+    and releases any unallocated inventory back to retail stock.
+    """
+    auction = await AuctionService.close_auction(
+        db=db,
+        auction_id=auction_id,
+        for_update=True,
+    )
+    return await AuctionService.get_auction_detail(
+        db=db,
+        auction_id=auction.id,
+        current_user=current_user,
+    )
+
+
+@router.post("/winners/{winner_id}/convert-to-order")
+async def convert_winner_to_order_endpoint(
+    winner_id: UUID,
+    order_id: Optional[int] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    """
+    Converts a winning allocation into a formal order and deducts physical inventory,
+    atomically consuming the reservation with zero double-counting.
+    """
+    winner = await AuctionService.convert_winner_to_order(
+        db=db,
+        winner_id=winner_id,
+        current_user=current_user,
+        order_id=order_id,
+    )
+    return {
+        "status": "converted",
+        "winner_id": winner.id,
+        "auction_id": winner.auction_id,
+        "order_id": winner.order_id,
+        "payment_status": winner.payment_status.value,
+        "allocated_qty": winner.allocated_qty,
+        "balance_paid": float(winner.balance_paid),
+    }
+
+
+@router.post("/winners/{winner_id}/mark-default")
+async def mark_winner_default_endpoint(
+    winner_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    """
+    Marks a winning bidder as defaulted, forfeits deposit, and releases
+    their reserved allocated units back to general retail stock.
+    """
+    winner = await AuctionService.handle_winner_default(
+        db=db,
+        winner_id=winner_id,
+        current_user=current_user,
+    )
+    return {
+        "status": "defaulted",
+        "winner_id": winner.id,
+        "auction_id": winner.auction_id,
+        "payment_status": winner.payment_status.value,
+        "is_defaulted": winner.is_defaulted,
+        "deposit_forfeited": winner.deposit_forfeited,
+        "released_qty": winner.allocated_qty,
+    }
+
+
+@router.post("/registrations/{registration_id}/verify-deposit", response_model=AuctionRegistrationResponse)
+async def verify_registration_deposit(
+    registration_id: UUID,
+    payment_data: AuctionRegistrationPaymentVerify,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    """
+    Payment gateway verification endpoint: confirms deposit payment,
+    transitions registration to CONFIRMED, and logs audit events idempotently.
+    """
+    reg, payment = await AuctionService.verify_registration_deposit_payment(
+        db=db,
+        registration_id=registration_id,
+        current_user=current_user,
+        payment_data=payment_data,
+    )
+    return build_registration_response(reg, payment)
+
+
+@router.post("/registrations/{registration_id}/pay-deposit", response_model=AuctionRegistrationResponse)
+async def pay_registration_deposit(
+    registration_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    """
+    Retries deposit payment for an eligible pending registration.
+    Generates a new Razorpay gateway order while preserving previous attempts for audit history.
+    """
+    reg, payment = await AuctionService.retry_registration_deposit_payment(
+        db=db,
+        registration_id=registration_id,
+        current_user=current_user,
+    )
+    return build_registration_response(reg, payment)
+
+
+@router.get("/{auction_id}/registration-options", response_model=RegistrationOptionsResponse)
+async def get_registration_options(
+    auction_id: UUID,
+    requested_qty: Optional[int] = Query(None, gt=0, description="Optional quantity for dynamic deposit preview"),
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    """
+    Fetches available delivery options (Hubs for Dealers, Addresses for Customers),
+    eligibility status, and dynamic deposit calculation preview.
+    """
+    return await AuctionService.get_registration_options(
+        db=db,
+        auction_id=auction_id,
+        current_user=current_user,
+        requested_qty=requested_qty,
+    )
+
+
+@router.post("/{auction_id}/register", response_model=AuctionRegistrationResponse, status_code=status.HTTP_201_CREATED)
+async def register_for_auction(
+    auction_id: UUID,
+    data: AuctionRegistrationCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    """
+    Registers an eligible user (Dealer for Type A, Customer for Type B) for an auction.
+    Supports deposit-disabled (instant confirmation) and deposit-enabled (payment intent).
+    """
+    reg, payment = await AuctionService.register_for_auction(
+        db=db,
+        auction_id=auction_id,
+        current_user=current_user,
+        data=data,
+    )
+    return build_registration_response(reg, payment)
+
+
+@router.get("/{auction_id}/my-registration", response_model=AuctionRegistrationResponse)
+async def get_my_registration(
+    auction_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    """
+    Returns authenticated user's registration details and payment status for this auction.
+    """
+    reg, payment = await AuctionService.get_my_registration(
+        db=db,
+        auction_id=auction_id,
+        current_user=current_user,
+    )
+    return build_registration_response(reg, payment)
+
+
+@router.post("/{auction_id}/bids", response_model=AuctionBidResponse, status_code=status.HTTP_201_CREATED)
+async def place_bid(
+    auction_id: UUID,
+    bid_data: AuctionBidCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    """
+    Places a bid on an active auction with serialized row locking,
+    single active bid replacement, and dynamic greedy quantity allocation.
+    """
+    return await AuctionService.place_bid(
+        db=db,
+        auction_id=auction_id,
+        current_user=current_user,
+        bid_data=bid_data,
+    )
+
+
+@router.get("/{auction_id}/bids/my-bid", response_model=MyBidAllocationResponse)
+async def get_my_bid_and_allocation(
+    auction_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    """
+    Returns authenticated bidder's current active bid, dynamic allocation quantity,
+    winning status, total payable estimate, and full bidding history.
+    """
+    return await AuctionService.get_my_bid_and_allocation(
+        db=db,
+        auction_id=auction_id,
+        current_user=current_user,
+    )
+
+
+@router.get("/{auction_id}/live", response_model=PublicAuctionLiveStateResponse)
+async def get_public_live_state(
+    auction_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
+    """
+    Returns real-time aggregate auction metrics for live screen display.
+    Privacy-preserving: contains NO participant identities or competitor bid records.
+    """
+    return await AuctionService.get_public_live_state(
+        db=db,
+        auction_id=auction_id,
+    )
+
+

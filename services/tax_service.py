@@ -74,14 +74,21 @@ class TaxService:
         seller_state: Optional[str] = None,
         is_inclusive: bool = True,
         product: Optional[Product] = None,
-        tax_category: Optional[TaxCategory] = None
+        tax_category: Optional[TaxCategory] = None,
+        strict_state_validation: bool = False,
     ):
         """
         Parses pricing into Net Taxable Value and Tax Amounts.
         Supports Inter-state (IGST) vs Intra-state (CGST+SGST).
         If is_inclusive is True, base_price includes tax. If False, base_price excludes tax.
         Accepts pre-loaded product and tax_category to avoid redundant queries during checkout.
+        When strict_state_validation is True, both buyer_state and seller_state are strictly required.
         """
+        if strict_state_validation:
+            if not buyer_state or not str(buyer_state).strip():
+                raise ValueError("Buyer state is required for strict tax calculation")
+            if not seller_state or not str(seller_state).strip():
+                raise ValueError("Seller state is required for strict tax calculation")
         if product is None and product_id:
             product = await db.get(Product, product_id)
 

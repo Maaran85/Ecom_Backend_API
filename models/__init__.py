@@ -38,6 +38,22 @@ from .tds_configuration import TDSConfiguration
 from .fee_configuration import FeeConfiguration
 from .billing_slab import BillingSlab
 from auction.models import AuctionItem, AuctionBid
+from .auction import (
+    Auction,
+    UnifiedAuctionRegistration,
+    AuctionRegistration,
+    UnifiedAuctionBid,
+    AuctionAllocationSnapshot,
+    AuctionWinner,
+    AuctionType,
+    AuctionStatus as UnifiedAuctionStatus,
+    BidderType,
+    BidForType,
+    DepositPaymentStatus,
+    RegistrationStatus,
+    BidStatus,
+    WinnerPaymentStatus,
+)
 
 __all__ = [
     "User", "UserRole", "CustomerUser",
@@ -72,6 +88,10 @@ __all__ = [
     "CustomerReferralProfile", "ReferralOrderCommission", "ReferralItemCommission", "CustomerWallet", "WalletTransaction", "WalletRedemption", "CommissionStatus", "WalletTxnType",
     "Partner",
     "AuctionItem", "AuctionBid",
+    "Auction", "AuctionRegistration", "UnifiedAuctionBid",
+    "AuctionAllocationSnapshot", "AuctionWinner",
+    "AuctionType", "UnifiedAuctionStatus", "BidderType", "BidForType",
+    "DepositPaymentStatus", "RegistrationStatus", "BidStatus", "WinnerPaymentStatus",
     "TDSConfiguration", "FeeConfiguration",
     "DealerFinancialYearSummary",
     "Settlement", "SettlementItem", "SettlementAdjustment",

@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, ForeignKey, JSON, DateTime, Boolean
+from sqlalchemy import Column, Integer, String, Float, ForeignKey, JSON, DateTime, Boolean, CheckConstraint
 from sqlalchemy.dialects.postgresql import UUID
 import uuid
 from sqlalchemy.orm import relationship, backref
@@ -72,7 +72,8 @@ class Product(Base):
     average_rating = Column(Float, nullable=True, default=0.0)  # Calculated from reviews
     category_id = Column(Integer, ForeignKey("categories.id"), nullable=False)
     subcategory_id = Column(Integer, ForeignKey("categories.id"), nullable=True, index=True)
-    dealer_id = Column(UUID(as_uuid=True), ForeignKey("dealers.id"), nullable=False, index=True)  # All products must belong to a dealer
+    dealer_id = Column(UUID(as_uuid=True), ForeignKey("dealers.id"), nullable=True, index=True)
+    partner_id = Column(Integer, ForeignKey("partners.id"), nullable=True, index=True)
     is_approved = Column(Boolean, default=False, nullable=False)
     reject_reasons = Column(JSON, nullable=True, default=[])
     is_deleted = Column(Boolean, default=False, nullable=False)
@@ -112,7 +113,15 @@ class Product(Base):
     brand = relationship("Brand", back_populates="products", lazy="selectin")
     subcategory = relationship("Category", foreign_keys=[subcategory_id])
     dealer = relationship("Dealer", back_populates="products")
+    partner = relationship("Partner", backref="products", foreign_keys=[partner_id])
     children = relationship("Product", backref=backref('parent', remote_side=[id]))
     reviews = relationship("Review", back_populates="product", cascade="all, delete-orphan")
+    
+    __table_args__ = (
+        CheckConstraint(
+            "(dealer_id IS NOT NULL AND partner_id IS NULL) OR (dealer_id IS NULL AND partner_id IS NOT NULL)",
+            name="ck_products_exact_single_owner"
+        ),
+    )
 
 

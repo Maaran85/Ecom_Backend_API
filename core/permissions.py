@@ -25,6 +25,18 @@ LOGISTICS_ROLES = [
     UserRole.LOGISTICS_ADMIN, UserRole.LOGISTICS_MANAGER
 ]
 
+PARTNER_ROLES = [
+    UserRole.PARTNER_CATALOG_MANAGER,
+    UserRole.PARTNER_HELPDESK_MANAGER,
+    UserRole.PARTNER_SUPPORT_MANAGER,
+    UserRole.PARTNER_BACKOFFICE,
+    UserRole.PARTNER_FINANCE_SPECIALIST,
+    UserRole.PARTNER_LOGISTICS_SPECIALIST,
+    UserRole.PARTNER_TECH_SUPPORT,
+    UserRole.PARTNER_HELPDESK_OPERATOR,
+    UserRole.PARTNER_HELPDESK_SUPERVISOR,
+]
+
 security = HTTPBearer()
 
 async def get_current_user(
@@ -212,18 +224,30 @@ async def require_logistics_or_admin(current_user: User = Depends(get_current_ac
     return current_user
 
 async def require_dealer_or_admin(current_user: User = Depends(get_current_active_user)) -> User:
-    """Require dealer or admin access"""
-    if current_user.role not in DEALER_ROLES + [UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEALER]:
-        # UserRole.DEALER is usually in DEALER_ROLES but being explicit is safer
+    """Require dealer, partner or admin access"""
+    allowed_roles = DEALER_ROLES + PARTNER_ROLES + [UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.ADMIN_USER, UserRole.DEALER]
+    if current_user.role not in allowed_roles and not current_user.partner_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Dealer or Admin access required"
+            detail="Dealer, Partner or Admin access required"
+        )
+    return current_user
+
+async def require_partner_or_admin(current_user: User = Depends(get_current_active_user)) -> User:
+    """Require partner staff or admin access"""
+    is_partner = current_user.role in PARTNER_ROLES or bool(current_user.partner_id)
+    is_admin = current_user.role in [UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.ADMIN_USER]
+    if not (is_partner or is_admin):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Partner or Admin access required"
         )
     return current_user
 
 def check_dealer_or_admin(user: User) -> bool:
-    """Check if user is dealer or admin"""
-    return user.role in DEALER_ROLES + [UserRole.ADMIN, UserRole.SUPER_ADMIN]
+    """Check if user is dealer, partner or admin"""
+    allowed_roles = DEALER_ROLES + PARTNER_ROLES + [UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.ADMIN_USER, UserRole.DEALER]
+    return user.role in allowed_roles or bool(user.partner_id)
 
 def is_online_payment_method(payment_method: str) -> bool:
     """Check if payment method is an online/prepaid method (not COD)"""

@@ -28,6 +28,7 @@ from models.user import UserRole
 from models.dealer import Dealer as DealerModel
 from models.partner import Partner as PartnerModel
 from models.inventory import ProductInventory as ProductInventoryModel
+from models.hub import DeliveryHub as DeliveryHubModel
 from schemas.search_history import SearchHistory
 from models.cart import OrderItem as OrderItemModel, CartItem as CartItemModel
 from core.permissions import (
@@ -623,8 +624,25 @@ async def create_product(
     
     db_product = ProductModel(**product_data)
     
-    # Automatically assign dealer_id if the user is a dealer
-    if current_user.role in [UserRole.DEALER, UserRole.DEALER_MANAGER, UserRole.DEALER_INVENTORY, UserRole.DEALER_ORDERS, UserRole.DEALER_FINANCE]:
+    # Resolve ownership (Dealer vs Partner vs SuperAdmin)
+    partner_roles = [
+        UserRole.PARTNER_CATALOG_MANAGER,
+        UserRole.PARTNER_HELPDESK_MANAGER,
+        UserRole.PARTNER_SUPPORT_MANAGER,
+        UserRole.PARTNER_BACKOFFICE,
+        UserRole.PARTNER_FINANCE_SPECIALIST,
+        UserRole.PARTNER_LOGISTICS_SPECIALIST,
+        UserRole.PARTNER_TECH_SUPPORT,
+        UserRole.PARTNER_HELPDESK_OPERATOR,
+        UserRole.PARTNER_HELPDESK_SUPERVISOR,
+    ]
+    is_admin = current_user.role in [UserRole.ADMIN, UserRole.SUPER_ADMIN]
+    is_dealer_user = current_user.role in [
+        UserRole.DEALER, UserRole.DEALER_MANAGER, UserRole.DEALER_INVENTORY, UserRole.DEALER_ORDERS, UserRole.DEALER_FINANCE
+    ]
+    is_partner_user = (current_user.role in partner_roles) or (current_user.partner_id is not None and not is_admin and not is_dealer_user)
+
+    if is_dealer_user:
         resolved_d_id = current_user.dealer_id
         if not resolved_d_id:
             dealer_res = await db.execute(select(DealerModel).where(DealerModel.user_id == current_user.id))
@@ -636,15 +654,61 @@ async def create_product(
                 current_user.dealer_id = dealer.id
         if resolved_d_id:
             db_product.dealer_id = resolved_d_id
+            db_product.partner_id = None
         else:
             raise HTTPException(status_code=403, detail="You must have a dealer profile to create products.")
-    
-    # If dealer_id is still not set (e.g. admin didn't provide one), check if it's mandatory
-    if not db_product.dealer_id:
-        if current_user.role in [UserRole.ADMIN, UserRole.SUPER_ADMIN]:
-             db_product.dealer_id = product_in.dealer_id or 1
+    elif is_partner_user:
+        resolved_p_id = current_user.partner_id
+        if not resolved_p_id:
+            raise HTTPException(status_code=403, detail="Partner account has no associated partner profile.")
+        # If product_in.partner_id is provided, ensure it matches authenticated partner's ID
+        if product_in.partner_id and product_in.partner_id != resolved_p_id:
+            raise HTTPException(status_code=403, detail="Cannot create products on behalf of another partner organization.")
+        p_check = await db.execute(select(PartnerModel).where(PartnerModel.id == resolved_p_id, PartnerModel.is_active == True))
+        if not p_check.scalar_one_or_none():
+            raise HTTPException(status_code=403, detail="Partner organization is inactive or not found.")
+        db_product.partner_id = resolved_p_id
+        db_product.dealer_id = None
+        # Partner products created by partner managers have is_approved=False by default (requires admin approval)
+        db_product.is_approved = False
+    elif is_admin:
+        # Cannot specify both dealer_id and partner_id simultaneously
+        if product_in.partner_id and product_in.dealer_id:
+            raise HTTPException(status_code=400, detail="Product cannot specify both dealer_id and partner_id simultaneously.")
+
+        # Admin can create on behalf of a partner or dealer, or directly using supplied IDs
+        if product_in.partner_id:
+            p_check = await db.execute(select(PartnerModel).where(PartnerModel.id == product_in.partner_id, PartnerModel.is_active == True))
+            if not p_check.scalar_one_or_none():
+                raise HTTPException(status_code=400, detail="Specified partner not found or inactive.")
+            db_product.partner_id = product_in.partner_id
+            db_product.dealer_id = None
+        elif product_in.dealer_id:
+            d_check = await db.execute(select(DealerModel).where(DealerModel.id == product_in.dealer_id, DealerModel.is_deleted == False))
+            if not d_check.scalar_one_or_none():
+                raise HTTPException(status_code=400, detail="Specified dealer not found or inactive.")
+            db_product.dealer_id = product_in.dealer_id
+            db_product.partner_id = None
+        elif current_user.partner_id:
+            p_check = await db.execute(select(PartnerModel).where(PartnerModel.id == current_user.partner_id, PartnerModel.is_active == True))
+            if not p_check.scalar_one_or_none():
+                raise HTTPException(status_code=400, detail="Specified partner not found or inactive.")
+            db_product.partner_id = current_user.partner_id
+            db_product.dealer_id = None
         else:
-             raise HTTPException(status_code=400, detail="Dealer ID is required for product creation.")
+            # Automatically assign to canonical MuliKart Platform Partner
+            from core.platform_resolver import get_or_create_canonical_mulikart_partner
+            canonical_partner = await get_or_create_canonical_mulikart_partner(db)
+            db_product.partner_id = canonical_partner.id
+            db_product.dealer_id = None
+        if product_data.get("is_approved") is None:
+            db_product.is_approved = True
+    else:
+        raise HTTPException(status_code=403, detail="You do not have permission to create products.")
+
+    # Validate exact single owner
+    if (db_product.dealer_id is None and db_product.partner_id is None) or (db_product.dealer_id is not None and db_product.partner_id is not None):
+        raise HTTPException(status_code=400, detail="Product must belong to exactly one owner (either dealer or partner).")
 
     # Inherit from parent product if creating a child product directly
     if db_product.parent_product_id:
@@ -789,6 +853,7 @@ async def create_product(
                 subcategory_id=db_product.subcategory_id,
                 brand_id=db_product.brand_id,
                 dealer_id=db_product.dealer_id,
+                partner_id=db_product.partner_id,
                 is_approved=db_product.is_approved,
                 is_returnable=db_product.is_returnable,
                 return_window_days=db_product.return_window_days,
@@ -842,13 +907,45 @@ async def update_product(
         
     # Permission check
     if current_user.role != UserRole.ADMIN and current_user.role != UserRole.SUPER_ADMIN:
-        dealer_res = await db.execute(select(DealerModel).where(DealerModel.user_id == current_user.id))
-        dealer = dealer_res.scalar_one_or_none()
-        if not dealer or db_product.dealer_id != dealer.id:
-            raise HTTPException(status_code=403, detail="Not authorized to update this product")
-        if not dealer.is_active:
-            raise HTTPException(status_code=403, detail="Your dealer account is currently inactive. You cannot update products.")
+        partner_roles = [
+            UserRole.PARTNER_CATALOG_MANAGER,
+            UserRole.PARTNER_SUPPORT_MANAGER,
+            UserRole.PARTNER_BACKOFFICE,
+            UserRole.PARTNER_FINANCE_SPECIALIST,
+            UserRole.PARTNER_LOGISTICS_SPECIALIST,
+            UserRole.PARTNER_TECH_SUPPORT,
+            UserRole.PARTNER_HELPDESK_OPERATOR,
+            UserRole.PARTNER_HELPDESK_SUPERVISOR,
+        ]
+        is_partner_user = (current_user.partner_id is not None) or (current_user.role in partner_roles)
+        if is_partner_user:
+            if not current_user.partner_id or db_product.partner_id != current_user.partner_id:
+                raise HTTPException(status_code=403, detail="Not authorized to update this product")
+        else:
+            dealer_res = await db.execute(select(DealerModel).where(DealerModel.user_id == current_user.id))
+            dealer = dealer_res.scalar_one_or_none()
+            if not dealer or db_product.dealer_id != dealer.id:
+                raise HTTPException(status_code=403, detail="Not authorized to update this product")
+            if not dealer.is_active:
+                raise HTTPException(status_code=403, detail="Your dealer account is currently inactive. You cannot update products.")
     update_data = product_in.model_dump(exclude_unset=True)
+    if current_user.role not in [UserRole.ADMIN, UserRole.SUPER_ADMIN]:
+        update_data.pop("partner_id", None)
+        update_data.pop("dealer_id", None)
+    else:
+        if "partner_id" in update_data and update_data["partner_id"]:
+            if "dealer_id" in update_data and update_data["dealer_id"]:
+                raise HTTPException(status_code=400, detail="Product cannot specify both dealer_id and partner_id simultaneously.")
+            p_check = await db.execute(select(PartnerModel).where(PartnerModel.id == update_data["partner_id"], PartnerModel.is_active == True))
+            if not p_check.scalar_one_or_none():
+                raise HTTPException(status_code=400, detail="Specified partner not found or inactive.")
+            update_data["dealer_id"] = None
+        elif "dealer_id" in update_data and update_data["dealer_id"]:
+            d_check = await db.execute(select(DealerModel).where(DealerModel.id == update_data["dealer_id"], DealerModel.is_deleted == False))
+            if not d_check.scalar_one_or_none():
+                raise HTTPException(status_code=400, detail="Specified dealer not found or inactive.")
+            update_data["partner_id"] = None
+
     if update_data.get("sku") == "":
         update_data["sku"] = None
         
@@ -921,6 +1018,10 @@ async def update_product(
 
     for key, value in update_data.items():
         setattr(db_product, key, value)
+
+    # Validate exact single owner
+    if (db_product.dealer_id is None and db_product.partner_id is None) or (db_product.dealer_id is not None and db_product.partner_id is not None):
+        raise HTTPException(status_code=400, detail="Product must belong to exactly one owner (either dealer or partner).")
 
     if "tax_category_id" in update_data:
         gst_logger.info(
@@ -1059,6 +1160,7 @@ async def update_product(
                 matched_child.subcategory_id = db_product.subcategory_id
                 matched_child.brand_id = db_product.brand_id
                 matched_child.dealer_id = db_product.dealer_id
+                matched_child.partner_id = db_product.partner_id
                 matched_child.is_approved = db_product.is_approved
                 matched_child.is_returnable = db_product.is_returnable
                 matched_child.return_window_days = db_product.return_window_days
@@ -1086,6 +1188,7 @@ async def update_product(
                     subcategory_id=db_product.subcategory_id,
                     brand_id=db_product.brand_id,
                     dealer_id=db_product.dealer_id,
+                    partner_id=db_product.partner_id,
                     is_approved=db_product.is_approved,
                     is_returnable=db_product.is_returnable,
                     return_window_days=db_product.return_window_days,
@@ -1149,10 +1252,25 @@ async def delete_product(
         
     # Permission check
     if current_user.role != UserRole.ADMIN and current_user.role != UserRole.SUPER_ADMIN:
-        dealer_res = await db.execute(select(DealerModel).where(DealerModel.user_id == current_user.id))
-        dealer = dealer_res.scalar_one_or_none()
-        if not dealer or db_product.dealer_id != dealer.id:
-            raise HTTPException(status_code=403, detail="Not authorized to delete this product")
+        partner_roles = [
+            UserRole.PARTNER_CATALOG_MANAGER,
+            UserRole.PARTNER_SUPPORT_MANAGER,
+            UserRole.PARTNER_BACKOFFICE,
+            UserRole.PARTNER_FINANCE_SPECIALIST,
+            UserRole.PARTNER_LOGISTICS_SPECIALIST,
+            UserRole.PARTNER_TECH_SUPPORT,
+            UserRole.PARTNER_HELPDESK_OPERATOR,
+            UserRole.PARTNER_HELPDESK_SUPERVISOR,
+        ]
+        is_partner_user = (current_user.partner_id is not None) or (current_user.role in partner_roles)
+        if is_partner_user:
+            if not current_user.partner_id or db_product.partner_id != current_user.partner_id:
+                raise HTTPException(status_code=403, detail="Not authorized to delete this product")
+        else:
+            dealer_res = await db.execute(select(DealerModel).where(DealerModel.user_id == current_user.id))
+            dealer = dealer_res.scalar_one_or_none()
+            if not dealer or db_product.dealer_id != dealer.id:
+                raise HTTPException(status_code=403, detail="Not authorized to delete this product")
 
     # Check if ordered
     order_result = await db.execute(select(OrderItemModel).where(OrderItemModel.product_id == product_id))
@@ -1330,7 +1448,9 @@ async def get_products(
     category_id: Optional[int] = None,
     subcategory_id: Optional[int] = None,
     dealer_id: Optional[UUID] = None,
+    partner_id: Optional[int] = None,
     my_products: Optional[bool] = False,
+    is_partner_product: Optional[bool] = None,
     hub_id: Optional[int] = None,
     search: Optional[str] = None,
     q: Optional[str] = None,
@@ -1344,30 +1464,77 @@ async def get_products(
 ):
     """Get all products with pagination, search, category, and subcategory filter"""
     target_dealer_id = dealer_id
-    if (my_products or (not target_dealer_id and my_products is not False)) and current_user and hasattr(current_user, 'role') and current_user.role in [UserRole.DEALER, UserRole.DEALER_MANAGER, UserRole.DEALER_INVENTORY, UserRole.DEALER_ORDERS, UserRole.DEALER_FINANCE]:
-        if my_products:
-            if getattr(current_user, 'dealer_id', None):
-                target_dealer_id = current_user.dealer_id
-            else:
-                d_check = await db.execute(select(DealerModel.id).where(DealerModel.user_id == current_user.id))
-                target_dealer_id = d_check.scalar_one_or_none()
+    target_partner_id = partner_id
 
-    query = select(ProductModel).join(DealerModel).outerjoin(PartnerModel, DealerModel.partner_id == PartnerModel.id).where(
-        ProductModel.is_deleted == False
+    partner_roles = [
+        UserRole.PARTNER_CATALOG_MANAGER,
+        UserRole.PARTNER_SUPPORT_MANAGER,
+        UserRole.PARTNER_BACKOFFICE,
+        UserRole.PARTNER_FINANCE_SPECIALIST,
+        UserRole.PARTNER_LOGISTICS_SPECIALIST,
+        UserRole.PARTNER_TECH_SUPPORT,
+        UserRole.PARTNER_HELPDESK_OPERATOR,
+        UserRole.PARTNER_HELPDESK_SUPERVISOR,
+    ]
+    if current_user and hasattr(current_user, 'role'):
+        if current_user.role in [UserRole.DEALER, UserRole.DEALER_MANAGER, UserRole.DEALER_INVENTORY, UserRole.DEALER_ORDERS, UserRole.DEALER_FINANCE]:
+            if my_products or (not target_dealer_id and not target_partner_id and my_products is not False):
+                if getattr(current_user, 'dealer_id', None):
+                    target_dealer_id = current_user.dealer_id
+                else:
+                    d_check = await db.execute(select(DealerModel.id).where(DealerModel.user_id == current_user.id))
+                    target_dealer_id = d_check.scalar_one_or_none()
+        elif current_user.partner_id is not None or current_user.role in partner_roles:
+            if my_products:
+                target_partner_id = current_user.partner_id
+
+    query = (
+        select(ProductModel)
+        .outerjoin(DealerModel, ProductModel.dealer_id == DealerModel.id)
+        .outerjoin(PartnerModel, or_(
+            ProductModel.partner_id == PartnerModel.id,
+            DealerModel.partner_id == PartnerModel.id
+        ))
+        .where(ProductModel.is_deleted == False)
     )
-    
-    # If no specific dealer is requested, show only active/approved parent products (Public view)
-    if not target_dealer_id:
+
+    if target_dealer_id:
+        query = query.where(ProductModel.dealer_id == target_dealer_id)
+        if not include_children:
+            query = query.where(ProductModel.parent_product_id.is_(None))
+    elif target_partner_id:
+        query = query.where(ProductModel.partner_id == target_partner_id)
+        if not include_children:
+            query = query.where(ProductModel.parent_product_id.is_(None))
+    elif is_partner_product is True:
+        query = query.where(ProductModel.partner_id.is_not(None))
+        if not include_children:
+            query = query.where(ProductModel.parent_product_id.is_(None))
+    elif is_partner_product is False:
+        query = query.where(ProductModel.dealer_id.is_not(None))
+        if not include_children:
+            query = query.where(ProductModel.parent_product_id.is_(None))
+    else:
+        # Public view: active dealers or active partners, approved products
         query = query.where(
-            DealerModel.access_status == 'active',
-            DealerModel.is_active == True, DealerModel.is_deleted == False,
             ProductModel.is_approved == True,
-            or_(DealerModel.partner_id.is_(None), PartnerModel.is_active == True)
+            or_(
+                and_(
+                    ProductModel.dealer_id.is_not(None),
+                    DealerModel.access_status == 'active',
+                    DealerModel.is_active == True,
+                    DealerModel.is_deleted == False,
+                    or_(DealerModel.partner_id.is_(None), PartnerModel.is_active == True)
+                ),
+                and_(
+                    ProductModel.partner_id.is_not(None),
+                    PartnerModel.is_active == True
+                )
+            )
         )
         if not include_children:
             query = query.where(ProductModel.parent_product_id.is_(None))
 
-    
     if subcategory_id is not None and category_id is not None:
         subcat_family = await get_category_descendant_ids(subcategory_id, db)
         cat_family = await get_category_descendant_ids(category_id, db)
@@ -1388,14 +1555,6 @@ async def get_products(
             ProductModel.category_id.in_(cat_family),
             ProductModel.subcategory_id.in_(cat_family)
         ))
-    
-    if target_dealer_id:
-        # For a specific dealer, show ALL their products including pending ones
-        query = query.where(
-            ProductModel.dealer_id == target_dealer_id
-        )
-        if not include_children:
-            query = query.where(ProductModel.parent_product_id.is_(None))
 
     search_term = (q or search or "").strip()
     if search_term:
@@ -1518,6 +1677,10 @@ async def search_products(
     search: Optional[str] = None,
     category_id: Optional[int] = None,
     subcategory_id: Optional[int] = None,
+    dealer_id: Optional[UUID] = None,
+    partner_id: Optional[int] = None,
+    my_products: Optional[bool] = False,
+    is_approved: Optional[bool] = None,
     min_price: Optional[float] = None,
     max_price: Optional[float] = None,
     min_rating: Optional[float] = None,
@@ -1536,6 +1699,31 @@ async def search_products(
 ):
     """Advanced product search with filters and sorting"""
     search_term = (q or search or "").strip()
+    target_dealer_id = dealer_id
+    target_partner_id = partner_id
+
+    partner_roles = [
+        UserRole.PARTNER_CATALOG_MANAGER,
+        UserRole.PARTNER_SUPPORT_MANAGER,
+        UserRole.PARTNER_BACKOFFICE,
+        UserRole.PARTNER_FINANCE_SPECIALIST,
+        UserRole.PARTNER_LOGISTICS_SPECIALIST,
+        UserRole.PARTNER_TECH_SUPPORT,
+        UserRole.PARTNER_HELPDESK_OPERATOR,
+        UserRole.PARTNER_HELPDESK_SUPERVISOR,
+    ]
+    if user and hasattr(user, 'role'):
+        if user.role in [UserRole.DEALER, UserRole.DEALER_MANAGER, UserRole.DEALER_INVENTORY, UserRole.DEALER_ORDERS, UserRole.DEALER_FINANCE]:
+            if my_products or (not target_dealer_id and not target_partner_id and my_products is not False):
+                if getattr(user, 'dealer_id', None):
+                    target_dealer_id = user.dealer_id
+                else:
+                    d_check = await db.execute(select(DealerModel.id).where(DealerModel.user_id == user.id))
+                    target_dealer_id = d_check.scalar_one_or_none()
+        elif user.partner_id is not None or user.role in partner_roles:
+            if my_products:
+                target_partner_id = user.partner_id
+
     # Save search history if user is logged in and query is provided
     if user and getattr(user, 'is_customer', False) and search_term:
         try:
@@ -1562,19 +1750,52 @@ async def search_products(
     SubcategoryModel = aliased(CategoryModel)
     query = (
         select(ProductModel)
-        .join(DealerModel)
-        .outerjoin(PartnerModel, DealerModel.partner_id == PartnerModel.id)
+        .outerjoin(DealerModel, ProductModel.dealer_id == DealerModel.id)
+        .outerjoin(PartnerModel, or_(
+            ProductModel.partner_id == PartnerModel.id,
+            DealerModel.partner_id == PartnerModel.id
+        ))
         .outerjoin(BrandModel, ProductModel.brand_id == BrandModel.id)
         .outerjoin(CategoryModel, ProductModel.category_id == CategoryModel.id)
         .outerjoin(SubcategoryModel, ProductModel.subcategory_id == SubcategoryModel.id)
-        .where(
-            ProductModel.is_deleted == False,
-            DealerModel.access_status == 'active',
-            DealerModel.is_active == True, DealerModel.is_deleted == False,
-            ProductModel.is_approved == True,
-            or_(DealerModel.partner_id.is_(None), PartnerModel.is_active == True)
-        )
+        .where(ProductModel.is_deleted == False)
     )
+
+    if target_dealer_id:
+        query = query.where(
+            or_(
+                ProductModel.dealer_id == target_dealer_id,
+                ProductModel.id.in_(
+                    select(ProductInventoryModel.product_id)
+                    .join(DeliveryHubModel, DeliveryHubModel.id == ProductInventoryModel.hub_id)
+                    .where(DeliveryHubModel.dealer_id == target_dealer_id, ProductInventoryModel.stock > 0)
+                )
+            )
+        )
+    elif target_partner_id:
+        query = query.where(ProductModel.partner_id == target_partner_id)
+    else:
+        # Public search view
+        query = query.where(
+            ProductModel.is_approved == True,
+            or_(
+                and_(
+                    ProductModel.dealer_id.is_not(None),
+                    DealerModel.access_status == 'active',
+                    DealerModel.is_active == True,
+                    DealerModel.is_deleted == False,
+                    or_(DealerModel.partner_id.is_(None), PartnerModel.is_active == True)
+                ),
+                and_(
+                    ProductModel.partner_id.is_not(None),
+                    PartnerModel.is_active == True
+                )
+            )
+        )
+
+    if is_approved is not None:
+        query = query.where(ProductModel.is_approved == is_approved)
+
     if not include_variants:
         query = query.where(ProductModel.parent_product_id.is_(None))
     

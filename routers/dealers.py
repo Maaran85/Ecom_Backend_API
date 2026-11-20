@@ -402,7 +402,14 @@ async def get_dealer_orders(
         .where(OrderItem.order_id == Order.id)
     )
     if dealer_id:
-        item_match = item_match.where(Product.dealer_id == dealer_id)
+        dealer_hub_subq = select(DeliveryHub.id).where(DeliveryHub.dealer_id == dealer_id)
+        item_match = item_match.where(
+            or_(
+                Product.dealer_id == dealer_id,
+                OrderItem.hub_id.in_(dealer_hub_subq),
+                Order.buyer_dealer_id == dealer_id,
+            )
+        )
     if hub_id:
         item_match = item_match.where(OrderItem.hub_id == hub_id)
 
@@ -1155,7 +1162,13 @@ async def update_dealer_order_status(
         .join(OrderItem, Order.id == OrderItem.order_id)
         .join(Product, OrderItem.product_id == Product.id)
         .where(Order.id == order_id)
-        .where(Product.dealer_id == dealer.id)
+        .where(
+            or_(
+                Product.dealer_id == dealer.id,
+                OrderItem.hub_id.in_(select(DeliveryHub.id).where(DeliveryHub.dealer_id == dealer.id)),
+                Order.buyer_dealer_id == dealer.id,
+            )
+        )
         .options(
             selectinload(Order.items), 
             selectinload(Order.shipping_address),
@@ -1753,16 +1766,22 @@ async def update_dealer_order_item(
 
     if payload.status.lower() == "confirmed":
         from models.inventory import ProductInventory
+        from services.auction_service import AuctionService
         from sqlalchemy import func
         inventory_result = await db.execute(
             select(func.coalesce(func.sum(ProductInventory.stock), 0))
             .where(ProductInventory.product_id == item.product_id)
         )
-        current_stock = inventory_result.scalar() or 0
+        physical_stock = inventory_result.scalar() or 0
+        committed_stock = await AuctionService.get_committed_auction_stock(
+            db=db,
+            product_id=item.product_id,
+        )
+        current_stock = max(0, physical_stock - committed_stock)
         if current_stock < item.quantity:
             raise HTTPException(
                 status_code=400, 
-                detail=f"Insufficient stock to confirm this order. Required: {item.quantity}, Available: {current_stock}"
+                detail=f"Insufficient stock to confirm this order. Required: {item.quantity}, Available: {current_stock} (Physical: {physical_stock}, Reserved in auctions: {committed_stock})"
             )
         item.accepted_at = datetime.now(timezone.utc)
     # State transition validation for OrderItem status
@@ -3261,19 +3280,35 @@ async def get_dealer_hubs(
     auction_map = {}
     if hubs and product_id:
         try:
-            from auction.models import AuctionItem, AuctionStatus
+            from models.auction import Auction, AuctionStatus as UnifiedAuctionStatus
             hub_ids = [h.id for h in hubs]
             
-            auction_query = select(AuctionItem.hub_id, sqlfunc.sum(AuctionItem.qty)).where(
-                AuctionItem.hub_id.in_(hub_ids),
-                AuctionItem.product_id == product_id,
-                AuctionItem.status.in_([AuctionStatus.ACTIVE, AuctionStatus.PENDING])
-            ).group_by(AuctionItem.hub_id)
+            # Unified auction commitments per hub
+            u_auction_query = select(Auction.hub_id, sqlfunc.sum(Auction.total_qty)).where(
+                Auction.hub_id.in_(hub_ids),
+                Auction.product_id == product_id,
+                Auction.status.in_([UnifiedAuctionStatus.ACTIVE, UnifiedAuctionStatus.PUBLISHED])
+            ).group_by(Auction.hub_id)
             
-            auction_result = await db.execute(auction_query)
-            for row in auction_result.all():
+            u_auction_result = await db.execute(u_auction_query)
+            for row in u_auction_result.all():
                 if row[0] is not None:
-                    auction_map[row[0]] = row[1] or 0
+                    auction_map[row[0]] = (auction_map.get(row[0], 0) + (row[1] or 0))
+
+            # Legacy prototype fallback if present
+            try:
+                from auction.models import AuctionItem, AuctionStatus as LegacyAuctionStatus
+                leg_auction_query = select(AuctionItem.hub_id, sqlfunc.sum(AuctionItem.qty)).where(
+                    AuctionItem.hub_id.in_(hub_ids),
+                    AuctionItem.product_id == product_id,
+                    AuctionItem.status.in_([LegacyAuctionStatus.ACTIVE, LegacyAuctionStatus.PENDING])
+                ).group_by(AuctionItem.hub_id)
+                leg_res = await db.execute(leg_auction_query)
+                for row in leg_res.all():
+                    if row[0] is not None:
+                        auction_map[row[0]] = (auction_map.get(row[0], 0) + (row[1] or 0))
+            except Exception:
+                pass
         except Exception as e:
             print(f"Error fetching auction stock: {e}")
 

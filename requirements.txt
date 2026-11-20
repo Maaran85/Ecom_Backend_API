@@ -14,3 +14,4 @@ fastapi-mail
 sqlalchemy-utils
 cryptography
 tzdata
+razorpay

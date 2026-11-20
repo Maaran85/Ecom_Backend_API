@@ -45,7 +45,8 @@ class Order(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     order_number = Column(String(20), unique=True, index=True, nullable=True)
-    customer_id = Column(Integer, ForeignKey("customer_users.id"), nullable=False, index=True)
+    customer_id = Column(Integer, ForeignKey("customer_users.id"), nullable=True, index=True)
+    buyer_dealer_id = Column(UUID(as_uuid=True), ForeignKey("dealers.id"), nullable=True, index=True)
     
     # Pricing
     subtotal = Column(Float, nullable=False)          # Before any discounts (Inclusive of tax)
@@ -53,6 +54,7 @@ class Order(Base):
     wallet_amount_used = Column(Float, default=0.0)   # Wallet balance applied to this order
     delivery_charge = Column(Float, default=0.0)      # Total delivery fee
     total_amount = Column(Float, nullable=False)      # Final amount paid by customer
+    deposit_applied = Column(Float, default=0.0)      # Deposit applied from auction registration
     
     # Tax summary (Calculated backwards from inclusive price)
     tax_amount       = Column(Float, default=0.0)
@@ -113,6 +115,7 @@ class Order(Base):
     billing_address = relationship("Address", backref="orders_billing", foreign_keys=[billing_address_id])
     coupon = relationship("Coupon", backref="orders")
     customer = relationship("CustomerUser", backref="orders", foreign_keys=[customer_id])
+    buyer_dealer = relationship("Dealer", foreign_keys=[buyer_dealer_id])
     referrer = relationship("CustomerUser", foreign_keys=[referrer_id])
     payment = relationship("Payment", back_populates="order", uselist=False)
     returns = relationship("OrderReturn", back_populates="order", cascade="all, delete-orphan", foreign_keys="OrderReturn.order_id")

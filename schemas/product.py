@@ -99,6 +99,7 @@ class ProductBase(BaseModel):
     stock: int = 0
     category_id: Optional[int] = None
     dealer_id: Optional[UUID] = None
+    partner_id: Optional[int] = None
     images: Optional[List[str]] = None
     subcategory_id: Optional[int] = None
     brand_id: Optional[int] = None
@@ -170,6 +171,8 @@ class ProductUpdate(BaseModel):
     estimated_delivery_days: Optional[int] = None
     hsn_code: Optional[str] = None
     tax_category_id: Optional[int] = None
+    dealer_id: Optional[UUID] = None
+    partner_id: Optional[int] = None
     parent_product_id: Optional[UUID] = None
     referral_commission_rate: Optional[float] = None
     variants: Optional[List[ChildProductCreate]] = None

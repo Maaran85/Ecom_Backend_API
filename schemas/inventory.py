@@ -64,3 +64,74 @@ class BulkStockUpdateResponse(BaseModel):
 class HubStockAdd(BaseModel):
     product_id: UUID
     quantity: int = Field(..., description="Quantity of stock to add")
+
+
+# ==================== PARTNER INVENTORY SCHEMAS ====================
+
+class PartnerStockInRequest(BaseModel):
+    product_id: UUID
+    hub_id: int
+    quantity: int = Field(..., gt=0, description="Quantity of stock to add; must be strictly greater than 0")
+    reference_type: Optional[str] = Field("purchase_order", description="Reference type (e.g. purchase_order, consignment, inbound)")
+    reference_id: Optional[str] = None
+    notes: Optional[str] = None
+    partner_id: Optional[int] = Field(None, description="Explicit Partner ID when admin performs stock-in on behalf of partner")
+
+
+class PartnerStockInResponse(BaseModel):
+    success: bool = True
+    message: str
+    product_id: UUID
+    product_name: str
+    hub_id: int
+    hub_name: str
+    quantity_added: int
+    stock_before: int
+    stock_after: int
+    movement_id: int
+    created_at: datetime
+
+
+class PartnerProductStockResponse(BaseModel):
+    product_id: UUID
+    product_name: str
+    hub_id: Optional[int] = None
+    hub_name: Optional[str] = None
+    physical_stock: int
+    committed_stock: int
+    available_stock: int
+    hub_breakdown: Optional[List[dict]] = None
+
+
+class PartnerMovementItem(BaseModel):
+    id: int
+    product_id: UUID
+    product_name: Optional[str] = None
+    hub_id: Optional[int] = None
+    hub_name: Optional[str] = None
+    movement_type: str
+    quantity: int
+    stock_before: int
+    stock_after: int
+    reference_type: Optional[str] = None
+    notes: Optional[str] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class PartnerAuthorizedHubOption(BaseModel):
+    id: int
+    name: str
+    city: Optional[str] = None
+    state: Optional[str] = None
+    pincode: Optional[str] = None
+    address: str
+    is_active: bool
+    partner_id: Optional[int] = None
+    dealer_id: Optional[UUID] = None
+    is_direct_partner_hub: bool = False
+    is_primary: bool = False
+    facility_code: Optional[str] = None
+

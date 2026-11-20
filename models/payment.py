@@ -1,4 +1,5 @@
 from sqlalchemy import Column, Integer, String, Float, ForeignKey, Boolean, DateTime, JSON, Enum as SQLEnum
+from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from core.database import Base
@@ -23,7 +24,9 @@ class Payment(Base):
     __tablename__ = "payments"
 
     id = Column(Integer, primary_key=True, index=True)
-    order_id = Column(Integer, ForeignKey("orders.id", ondelete="CASCADE"), unique=True, nullable=False)
+    order_id = Column(Integer, ForeignKey("orders.id", ondelete="CASCADE"), unique=True, nullable=True)
+    payment_purpose = Column(String(50), default="ORDER_PAYMENT", nullable=False)
+    auction_registration_id = Column(UUID(as_uuid=True), ForeignKey("unified_auction_registrations.id", ondelete="SET NULL"), nullable=True, index=True)
     
     # Payment details
     amount = Column(Float, nullable=False)
@@ -32,7 +35,9 @@ class Payment(Base):
     
     # Transaction details
     transaction_id = Column(String, unique=True, nullable=False, index=True)
+    gateway_order_id = Column(String, nullable=True, index=True)
     payment_gateway = Column(String, default="MockPay")
+    currency = Column(String(10), default="INR", nullable=True)
     
     # Card details (for card payments)
     card_last4 = Column(String, nullable=True)
@@ -59,12 +64,14 @@ class Payment(Base):
     
     # Relationships
     order = relationship("Order", back_populates="payment")
+    auction_registration = relationship("UnifiedAuctionRegistration", foreign_keys=[auction_registration_id])
 
 class PaymentWebhook(Base):
     """Log of payment webhook events for audit trail"""
     __tablename__ = "payment_webhooks"
 
     id = Column(Integer, primary_key=True, index=True)
+    event_id = Column(String, unique=True, nullable=True, index=True)
     payment_id = Column(Integer, ForeignKey("payments.id", ondelete="CASCADE"), nullable=False)
     event_type = Column(String, nullable=False)  # payment.success, payment.failed, refund.processed
     payload = Column(JSON, nullable=True)

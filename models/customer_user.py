@@ -18,6 +18,9 @@ class CustomerUser(Base):
     failed_login_attempts = Column(Integer, default=0, nullable=True)
     locked_until = Column(DateTime(timezone=True), nullable=True)
     dob = Column(String, nullable=True)
+    is_business_profile = Column(Boolean, default=False, nullable=True)
+    company_name = Column(String(255), nullable=True)
+    gst_number = Column(String(15), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     deleted_at = Column(DateTime(timezone=True), nullable=True)
 
