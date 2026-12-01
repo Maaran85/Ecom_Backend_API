@@ -1311,44 +1311,108 @@ async def get_order(
 @router.get("/orders/{order_id}/invoice", tags=["orders"])
 async def download_order_invoice(
     order_id: int,
+    current_user: Any = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Generate and download order invoice PDF"""
+    """Generate and download order invoice PDF (authorized buyer, seller, or admin only)"""
+    from models.dealer import Dealer as DealerModel
+    from models.partner import Partner as PartnerModel
+    from models.user import UserRole
+    from types import SimpleNamespace
+
     result = await db.execute(
         select(OrderModel)
         .where(OrderModel.id == order_id)
         .options(
             selectinload(OrderModel.items).joinedload(OrderItemModel.product).joinedload(ProductModel.dealer),
+            selectinload(OrderModel.items).joinedload(OrderItemModel.product).joinedload(ProductModel.partner),
+            selectinload(OrderModel.items).joinedload(OrderItemModel.hub),
             selectinload(OrderModel.invoices),
-            joinedload(OrderModel.shipping_address),
-            joinedload(OrderModel.billing_address)
+            joinedload(OrderModel.shipping_address).joinedload(AddressModel.state_rel),
+            joinedload(OrderModel.billing_address).joinedload(AddressModel.state_rel),
+            joinedload(OrderModel.buyer_dealer),
         )
     )
     order = result.scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
 
+    # Strict Authorization Check
+    is_customer = getattr(current_user, "is_customer", False) or not hasattr(current_user, "role")
+    authorized = False
+    if is_customer:
+        authorized = (order.customer_id == current_user.id)
+    else:
+        if current_user.role in [UserRole.ADMIN, UserRole.SUPER_ADMIN]:
+            authorized = True
+        elif order.partner_id and current_user.partner_id == order.partner_id:
+            authorized = True
+        else:
+            d_res = await db.execute(select(DealerModel).where(DealerModel.user_id == current_user.id))
+            caller_dealer = d_res.scalar_one_or_none()
+            if caller_dealer:
+                if order.buyer_dealer_id == caller_dealer.id:
+                    authorized = True
+                elif any(it.product and it.product.dealer_id == caller_dealer.id for it in order.items):
+                    authorized = True
+                elif any(it.hub and it.hub.dealer_id == caller_dealer.id for it in order.items):
+                    authorized = True
+    if not authorized:
+        raise HTTPException(status_code=403, detail="Not authorized to download this invoice")
+
+    dealer = None
+    if order.items and order.items[0].product:
+        dealer = order.items[0].product.dealer
+
+    # For Type A Partner-to-Dealer orders, construct seller adapter from Partner
+    seller_obj = dealer
+    if not seller_obj and order.partner_id:
+        p_res = await db.execute(select(PartnerModel).where(PartnerModel.id == order.partner_id))
+        partner_obj = p_res.scalar_one_or_none()
+        if partner_obj:
+            seller_obj = SimpleNamespace(
+                business_name=partner_obj.partner_name,
+                business_address=partner_obj.address or "Central Platform Warehouse",
+                city=partner_obj.city or "",
+                pincode=partner_obj.pincode or "",
+                pan_number="",
+                gst_number=partner_obj.tax_id or "",
+            )
+
+    # For Type A buyer (Dealer), construct buyer address fallback from buyer_dealer if no shipping_address
+    ship_addr = order.shipping_address
+    bill_addr = order.billing_address or order.shipping_address
+    if not ship_addr and order.buyer_dealer:
+        bd = order.buyer_dealer
+        ship_addr = SimpleNamespace(
+            full_name=bd.business_name,
+            address_line1=bd.business_address or "",
+            address_line2=f"GSTIN: {bd.gst_number}" if bd.gst_number else "",
+            city=bd.city or "",
+            pincode=bd.pincode or "",
+        )
+        bill_addr = ship_addr
+
     invoice = order.invoices[0] if order.invoices else None
     if not invoice:
         from services.tax_service import TaxService
         invoice = OrderInvoiceModel(
             order_id=order.id,
+            dealer_id=dealer.id if dealer else None,
+            partner_id=order.partner_id,
             invoice_number=await TaxService.generate_tax_invoice_number(db),
             taxable_amount=getattr(order, 'subtotal', 0.0) or 0.0,
             cgst_amount=getattr(order, 'cgst_amount', 0.0) or 0.0,
             sgst_amount=getattr(order, 'sgst_amount', 0.0) or 0.0,
             igst_amount=getattr(order, 'igst_amount', 0.0) or 0.0,
             total_tax=getattr(order, 'tax_amount', 0.0) or 0.0,
+            tax_amount=getattr(order, 'tax_amount', 0.0) or 0.0,
             total_amount=getattr(order, 'total_amount', 0.0) or 0.0,
             pdf_url=None
         )
         db.add(invoice)
         await db.commit()
         await db.refresh(invoice)
-
-    dealer = None
-    if order.items and order.items[0].product:
-        dealer = order.items[0].product.dealer
 
     mkt_sac = "998314"
     mktg_sac = "998314"
@@ -1372,11 +1436,11 @@ async def download_order_invoice(
     from services.invoice_pdf import generate_invoice_pdf
     pdf_buffer = generate_invoice_pdf(
         invoice=invoice,
-        dealer=dealer,
+        dealer=seller_obj,
         order=order,
         order_items=order.items,
-        billing_address=order.billing_address or order.shipping_address,
-        shipping_address=order.shipping_address,
+        billing_address=bill_addr,
+        shipping_address=ship_addr,
         marketplace_sac=mkt_sac,
         marketing_sac=mktg_sac,
         logistics_sac=log_sac

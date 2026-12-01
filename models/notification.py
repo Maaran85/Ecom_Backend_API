@@ -26,6 +26,14 @@ class NotificationType(str, enum.Enum):
     SETTLEMENT_GENERATED = "settlement_generated"
     SETTLEMENT_APPROVED = "settlement_approved"
     SETTLEMENT_PAID = "settlement_paid"
+    AUCTION_WON = "auction_won"
+    BALANCE_PAYMENT_PENDING = "balance_payment_pending"
+    BALANCE_PAYMENT_CONFIRMED = "balance_payment_confirmed"
+    NEW_DEALER_ORDER = "new_dealer_order"
+    NEW_CUSTOMER_ORDER = "new_customer_order"
+    SHIPMENT_DISPATCHED = "shipment_dispatched"
+    SHIPMENT_IN_TRANSIT = "shipment_in_transit"
+    DELIVERY_FAILED = "delivery_failed"
 
 class NotificationChannel(str, enum.Enum):
     EMAIL = "email"

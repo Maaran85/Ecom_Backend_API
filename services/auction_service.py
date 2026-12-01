@@ -37,6 +37,11 @@ from models.location import State
 from models.payment import Payment, PaymentMethod, PaymentStatus, PaymentWebhook
 from models.inventory import ProductInventory, StockMovement, MovementType
 from models.cart import Order, OrderItem, OrderStatus
+from models.invoice import OrderInvoice
+from models.notification import NotificationType
+from services.payment_provider import get_payment_provider
+from services.shipment_service import ShipmentService
+from services.notification import AppNotificationService
 from schemas.auction import (
     AuctionCreate,
     AuctionUpdate,
@@ -1712,10 +1717,52 @@ class AuctionService:
                         deposit_forfeited=False,
                     )
                     db.add(winner)
+                    # Notify winner
+                    try:
+                        await AppNotificationService.create_notification(
+                            db=db,
+                            user_id=reg.bidder_user_id if reg and bid.bidder_type == BidderType.DEALER else None,
+                            customer_id=bid.customer_id if bid.bidder_type == BidderType.CUSTOMER else None,
+                            type=NotificationType.AUCTION_WON,
+                            title=f"Auction Won: {auction.title}",
+                            message=f"Congratulations! You won {bid.allocated_qty} units at ₹{bid.bid_amount}/unit. Please complete your balance payment of ₹{balance_payable} before {deadline.strftime('%d %b %Y')}.",
+                            data={"auction_id": str(auction.id), "allocated_qty": bid.allocated_qty, "balance_payable": float(balance_payable)},
+                        )
+                    except Exception as ne:
+                        logger.warning(f"Could not send AUCTION_WON notification: {ne}")
             else:
                 bid.status = BidStatus.LOST
                 if bid.registration and bid.registration.deposit_status == DepositPaymentStatus.PAID:
-                    bid.registration.deposit_status = DepositPaymentStatus.REFUNDED
+                    reg = bid.registration
+                    dep_pay = None
+                    if reg.payment_id:
+                        dp_res = await db.execute(select(Payment).where(Payment.id == reg.payment_id))
+                        dep_pay = dp_res.scalar_one_or_none()
+                    if dep_pay and dep_pay.refund_status != "REFUNDED":
+                        try:
+                            provider = get_payment_provider()
+                            ref_res = await provider.initiate_refund(
+                                gateway_payment_id=dep_pay.transaction_id,
+                                amount_inr=Decimal(str(reg.total_deposit_paid or dep_pay.amount or 0)),
+                                reason=f"Auction #{auction.id} closed - non-winning bidder deposit refund",
+                                simulate_success=True,
+                            )
+                            dep_pay.refund_transaction_id = ref_res.get("refund_transaction_id")
+                            dep_pay.refund_amount = float(ref_res.get("amount", 0.0))
+                            dep_pay.refund_reason = ref_res.get("reason")
+                            dep_pay.refund_status = ref_res.get("refund_status")
+                            if ref_res.get("refunded"):
+                                dep_pay.status = PaymentStatus.REFUNDED
+                                dep_pay.refunded_at = ref_res.get("refunded_at") or now_utc
+                                reg.deposit_status = DepositPaymentStatus.REFUNDED
+                            else:
+                                dep_pay.status = PaymentStatus.REFUND_PENDING
+                        except Exception as re_err:
+                            logger.warning(f"Simulated refund failed for reg #{reg.id}: {re_err}")
+                            dep_pay.status = PaymentStatus.REFUND_PENDING
+                            dep_pay.refund_status = "FAILED"
+                    elif not dep_pay:
+                        reg.deposit_status = DepositPaymentStatus.REFUNDED
 
         # 3. Calculate unallocated stock and record StockMovement release
         unallocated_stock = max(0, auction.total_qty - total_allocated)
@@ -1774,24 +1821,215 @@ class AuctionService:
         return auction
 
     @classmethod
+    async def _authorize_winner_caller(
+        cls,
+        db: AsyncSession,
+        winner: AuctionWinner,
+        current_user: Any,
+    ) -> None:
+        is_customer = getattr(current_user, "is_customer", False) or not hasattr(current_user, "role")
+        is_admin = not is_customer and current_user.role in [UserRole.SUPER_ADMIN, UserRole.ADMIN]
+        if is_admin:
+            return
+        if winner.bidder_type == BidderType.CUSTOMER:
+            if not is_customer or winner.customer_id != current_user.id:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized for this winning allocation")
+        elif winner.bidder_type == BidderType.DEALER:
+            dealer = await cls.get_dealer_for_user(current_user, db) if not is_customer else None
+            if not dealer or winner.dealer_id != dealer.id:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized for this winning allocation")
+
+    @classmethod
+    async def initiate_winner_balance_payment(
+        cls,
+        db: AsyncSession,
+        winner_id: UUID,
+        current_user: Any,
+    ) -> Tuple[AuctionWinner, Optional[Payment]]:
+        """
+        Initiates a simulated balance payment intent for a winning bidder.
+        Enforces 15-day deadline, prevents overpayment, and reuses pending intents idempotently.
+        """
+        w_res = await db.execute(
+            select(AuctionWinner)
+            .options(selectinload(AuctionWinner.auction))
+            .where(AuctionWinner.id == winner_id)
+            .with_for_update()
+        )
+        winner = w_res.scalar_one_or_none()
+        if not winner:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Auction winner record not found")
+
+        await cls._authorize_winner_caller(db, winner, current_user)
+
+        if winner.is_defaulted:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Winning allocation has defaulted")
+        if winner.order_id is not None and winner.payment_status == WinnerPaymentStatus.PAID:
+            p_res = await db.execute(
+                select(Payment).where(Payment.auction_winner_id == winner.id, Payment.status == PaymentStatus.SUCCESS).order_by(Payment.id.desc())
+            )
+            return winner, p_res.scalar_one_or_none()
+
+        now_utc = datetime.now(timezone.utc)
+        if winner.balance_payment_deadline and ensure_utc(winner.balance_payment_deadline) < now_utc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Balance payment deadline has expired")
+
+        outstanding = Decimal(str(winner.balance_payable or 0)) - Decimal(str(winner.balance_paid or 0))
+        if outstanding <= Decimal("0.00"):
+            winner.payment_status = WinnerPaymentStatus.PAID
+            winner.balance_paid = winner.balance_payable
+            await db.commit()
+            await cls.convert_winner_to_order(db, winner.id, current_user)
+            await db.refresh(winner)
+            return winner, None
+
+        # Check for existing pending payment intent
+        existing_p = await db.execute(
+            select(Payment)
+            .where(
+                Payment.auction_winner_id == winner.id,
+                Payment.payment_purpose == "AUCTION_BALANCE",
+                Payment.status == PaymentStatus.PENDING,
+            )
+            .order_by(Payment.id.desc())
+        )
+        pending_pay = existing_p.scalar_one_or_none()
+        if pending_pay:
+            return winner, pending_pay
+
+        provider = get_payment_provider()
+        receipt_id = f"rcpt_bal_{str(winner.id)[:8]}"
+        intent = await provider.create_payment_intent(
+            amount_inr=outstanding,
+            receipt=receipt_id,
+            notes={"auction_id": str(winner.auction_id), "winner_id": str(winner.id)},
+        )
+        txn_id = f"AUC_BAL_{uuid.uuid4().hex[:12].upper()}"
+        payment = Payment(
+            order_id=None,
+            payment_purpose="AUCTION_BALANCE",
+            auction_registration_id=winner.registration_id,
+            auction_winner_id=winner.id,
+            amount=float(outstanding),
+            payment_method=PaymentMethod.UPI,
+            status=PaymentStatus.PENDING,
+            verification_status="PENDING",
+            transaction_id=txn_id,
+            gateway_order_id=intent["id"],
+            payment_gateway=intent["provider"],
+            currency="INR",
+        )
+        db.add(payment)
+        await db.commit()
+        await db.refresh(payment)
+        return winner, payment
+
+    @classmethod
+    async def verify_winner_balance_payment(
+        cls,
+        db: AsyncSession,
+        winner_id: UUID,
+        current_user: Any,
+        payment_id: Optional[int] = None,
+        gateway_order_id: Optional[str] = None,
+        gateway_payment_id: Optional[str] = None,
+        signature: Optional[str] = None,
+        simulate_success: Optional[bool] = None,
+    ) -> Tuple[AuctionWinner, Payment]:
+        """
+        Verifies simulated balance payment on the backend, updates Payment & AuctionWinner,
+        and automatically triggers idempotent order, GST invoice, and shipment creation.
+        """
+        w_res = await db.execute(
+            select(AuctionWinner)
+            .options(selectinload(AuctionWinner.auction), selectinload(AuctionWinner.registration))
+            .where(AuctionWinner.id == winner_id)
+            .with_for_update()
+        )
+        winner = w_res.scalar_one_or_none()
+        if not winner:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Auction winner record not found")
+
+        await cls._authorize_winner_caller(db, winner, current_user)
+
+        if winner.is_defaulted:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Winning allocation has defaulted")
+
+        # Idempotent return if already paid & converted
+        if winner.payment_status == WinnerPaymentStatus.PAID and winner.order_id is not None:
+            p_res = await db.execute(
+                select(Payment).where(Payment.auction_winner_id == winner.id, Payment.status == PaymentStatus.SUCCESS).order_by(Payment.id.desc())
+            )
+            return winner, p_res.scalar_one_or_none()
+
+        # Find payment record
+        p_query = select(Payment).where(
+            Payment.auction_winner_id == winner.id,
+            Payment.payment_purpose == "AUCTION_BALANCE",
+        )
+        if payment_id:
+            p_query = p_query.where(Payment.id == payment_id)
+        elif gateway_order_id:
+            p_query = p_query.where(Payment.gateway_order_id == gateway_order_id)
+        p_res = await db.execute(p_query.order_by(Payment.id.desc()).with_for_update())
+        payment = p_res.scalar_one_or_none()
+        if not payment:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Balance payment intent not found")
+
+        if payment.status == PaymentStatus.SUCCESS and winner.order_id is not None:
+            return winner, payment
+
+        provider = get_payment_provider()
+        v_res = await provider.verify_payment(
+            gateway_order_id=gateway_order_id or payment.gateway_order_id,
+            gateway_payment_id=gateway_payment_id,
+            signature=signature,
+            simulate_success=simulate_success,
+        )
+        if not v_res.get("verified"):
+            payment.status = PaymentStatus.FAILED
+            payment.verification_status = "FAILED"
+            payment.failure_reason = v_res.get("failure_reason") or "Simulated payment failed"
+            await db.commit()
+            await db.refresh(payment)
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=payment.failure_reason)
+
+        now_utc = datetime.now(timezone.utc)
+        payment.status = PaymentStatus.SUCCESS
+        payment.verification_status = "VERIFIED"
+        payment.completed_at = now_utc
+        payment.failure_reason = None
+
+        winner.payment_status = WinnerPaymentStatus.PAID
+        winner.balance_paid = winner.balance_payable
+
+        await db.flush()
+        # Automatically convert to Order + Invoice + Shipment
+        winner = await cls.convert_winner_to_order(db, winner.id, current_user, payment=payment)
+        await db.refresh(payment)
+        return winner, payment
+
+    @classmethod
     async def convert_winner_to_order(
         cls,
         db: AsyncSession,
         winner_id: UUID,
         current_user: Any,
         order_id: Optional[int] = None,
+        payment: Optional[Payment] = None,
     ) -> AuctionWinner:
         """
-        Converts a winner allocation into a formal order.
-        Deducts physical stock from ProductInventory and links winner.order_id,
-        which atomically consumes the reservation without double-counting!
+        Converts a verified paid winner allocation into a formal Order, OrderInvoice, and Shipment.
+        Deducts physical stock from seller ProductInventory atomically.
+        Type A dealer inventory is NOT credited here; it is credited upon confirmed warehouse receipt.
         """
         w_res = await db.execute(
             select(AuctionWinner)
             .options(
-                selectinload(AuctionWinner.auction),
+                selectinload(AuctionWinner.auction).selectinload(Auction.product),
                 selectinload(AuctionWinner.bid),
-                selectinload(AuctionWinner.registration),
+                selectinload(AuctionWinner.registration).selectinload(UnifiedAuctionRegistration.delivery_hub),
+                selectinload(AuctionWinner.registration).selectinload(UnifiedAuctionRegistration.delivery_address).selectinload(Address.state_rel),
             )
             .where(AuctionWinner.id == winner_id)
             .with_for_update()
@@ -1808,9 +2046,17 @@ class AuctionService:
         if winner.order_id is not None:
             return winner
 
-        auction = winner.auction
+        # Security Gate: Enforce verified balance payment before order conversion
+        if Decimal(str(winner.balance_payable or 0)) > Decimal("0.00") and winner.payment_status != WinnerPaymentStatus.PAID:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Balance payment must be completed and verified before order creation",
+            )
 
-        # Deduct physical inventory
+        auction = winner.auction
+        reg = winner.registration
+
+        # Deduct physical inventory at seller hub
         hub_id = auction.hub_id
         if hub_id is not None:
             inv_res = await db.execute(
@@ -1840,22 +2086,73 @@ class AuctionService:
 
         stock_after = sum(inv.stock for inv in inventories)
 
+        # Calculate GST breakdown using TaxService
+        seller_state = await cls.resolve_auction_seller_state(db, auction)
+        buyer_state = None
+        if auction.auction_type == AuctionType.PARTNER_TO_DEALER and reg and reg.delivery_hub:
+            buyer_state = reg.delivery_hub.state
+            if not buyer_state and reg.delivery_hub.state_id:
+                buyer_state = await cls.resolve_state_name(db, reg.delivery_hub.state_id)
+        elif auction.auction_type == AuctionType.DEALER_TO_CUSTOMER and reg and reg.delivery_address:
+            if reg.delivery_address.state_rel:
+                buyer_state = reg.delivery_address.state_rel.name
+            elif reg.delivery_address.state_id:
+                buyer_state = await cls.resolve_state_name(db, reg.delivery_address.state_id)
+
+        from services.tax_service import TaxService
+        tax_info = await TaxService.calculate_item_tax(
+            db=db,
+            base_price=float(winner.winning_bid_price),
+            qty=winner.allocated_qty,
+            product_id=auction.product_id,
+            buyer_state=buyer_state,
+            seller_state=seller_state,
+            is_inclusive=True,
+            product=auction.product,
+            strict_state_validation=False,
+        )
+
         if order_id is None:
             shipping_addr_id = (
-                winner.registration.delivery_address_id
-                if (winner.registration and auction.auction_type == AuctionType.DEALER_TO_CUSTOMER)
+                reg.delivery_address_id
+                if (reg and auction.auction_type == AuctionType.DEALER_TO_CUSTOMER)
                 else None
             )
+            dest_hub_id = (
+                reg.delivery_hub_id
+                if (reg and auction.auction_type == AuctionType.PARTNER_TO_DEALER)
+                else None
+            )
+            notes_parts = [f"Auction #{auction.id} ({auction.auction_type.value})"]
+            if reg and reg.bid_for:
+                notes_parts.append(f"Intent: {reg.bid_for.value}")
+            if reg and reg.company_name:
+                notes_parts.append(f"Company: {reg.company_name}")
+            if reg and reg.gst_number:
+                notes_parts.append(f"GSTIN: {reg.gst_number}")
+
             order = Order(
                 customer_id=winner.customer_id,
                 buyer_dealer_id=winner.dealer_id,
                 shipping_address_id=shipping_addr_id,
+                billing_address_id=shipping_addr_id,
                 subtotal=float(winner.total_payable),
                 total_amount=float(winner.balance_payable),
                 deposit_applied=float(winner.deposit_applied),
+                tax_amount=tax_info["total_tax"],
+                cgst_amount=tax_info["cgst_amount"],
+                sgst_amount=tax_info["sgst_amount"],
+                igst_amount=tax_info["igst_amount"],
+                supply_state=buyer_state,
+                is_inter_state=tax_info["is_inter_state"],
                 status=OrderStatus.CONFIRMED,
-                payment_method="ONLINE",
+                payment_method=payment.payment_gateway if payment else "SimulatedPay",
                 is_auction_order=True,
+                auction_id=auction.id,
+                auction_winner_id=winner.id,
+                partner_id=auction.partner_id if auction.auction_type == AuctionType.PARTNER_TO_DEALER else None,
+                delivery_hub_id=dest_hub_id,
+                notes=" | ".join(notes_parts),
             )
             db.add(order)
             await db.flush()
@@ -1863,25 +2160,57 @@ class AuctionService:
             order.order_number = f"ORD-AUC-{formal_order_id}"
         else:
             formal_order_id = order_id
+            o_res = await db.execute(select(Order).where(Order.id == formal_order_id))
+            order = o_res.scalar_one()
 
-        # Determine item destination hub
-        dest_hub_id = (
-            winner.registration.delivery_hub_id
-            if (winner.registration and auction.auction_type == AuctionType.PARTNER_TO_DEALER)
+        if payment and not payment.order_id:
+            payment.order_id = formal_order_id
+
+        item_hub_id = (
+            reg.delivery_hub_id
+            if (reg and auction.auction_type == AuctionType.PARTNER_TO_DEALER)
             else hub_id
         )
 
-        # Create OrderItem linked to formal order
         order_item = OrderItem(
             order_id=formal_order_id,
             product_id=auction.product_id,
             quantity=winner.allocated_qty,
             price=float(winner.winning_bid_price),
-            hub_id=dest_hub_id,
+            tax_amount=tax_info["total_tax"],
+            cgst_rate=tax_info["cgst_rate"],
+            sgst_rate=tax_info["sgst_rate"],
+            igst_rate=tax_info["igst_rate"],
+            cgst_amount=tax_info["cgst_amount"],
+            sgst_amount=tax_info["sgst_amount"],
+            igst_amount=tax_info["igst_amount"],
+            hsn_code=getattr(auction.product, "hsn_code", None),
+            hub_id=item_hub_id,
             status="confirmed",
             payment_status="paid",
+            accepted_at=datetime.now(timezone.utc),
         )
         db.add(order_item)
+        await db.flush()
+
+        # Generate and persist OrderInvoice
+        inv_num = await TaxService.generate_tax_invoice_number(db)
+        order.tax_invoice_no = inv_num
+        invoice = OrderInvoice(
+            order_id=formal_order_id,
+            dealer_id=auction.dealer_id if auction.auction_type == AuctionType.DEALER_TO_CUSTOMER else None,
+            partner_id=auction.partner_id if auction.auction_type == AuctionType.PARTNER_TO_DEALER else None,
+            invoice_number=inv_num,
+            taxable_amount=tax_info["taxable_amount"],
+            cgst_amount=tax_info["cgst_amount"],
+            sgst_amount=tax_info["sgst_amount"],
+            igst_amount=tax_info["igst_amount"],
+            total_tax=tax_info["total_tax"],
+            tax_amount=tax_info["total_tax"],
+            total_amount=float(winner.total_payable),
+            is_reverse_charge=False,
+        )
+        db.add(invoice)
 
         # Record physical deduction at source hub in StockMovement
         db.add(
@@ -1899,44 +2228,25 @@ class AuctionService:
             )
         )
 
-        # For Type A (Partner -> Dealer) auctions: Credit the allocated stock to winning dealer's destination hub
-        if auction.auction_type == AuctionType.PARTNER_TO_DEALER and dest_hub_id:
-            dest_inv_res = await db.execute(
-                select(ProductInventory)
-                .where(
-                    ProductInventory.product_id == auction.product_id,
-                    ProductInventory.hub_id == dest_hub_id,
-                )
-                .with_for_update()
-            )
-            dest_inv = dest_inv_res.scalar_one_or_none()
-            if dest_inv:
-                dest_stock_before = dest_inv.stock
-                dest_inv.stock += winner.allocated_qty
-                dest_stock_after = dest_inv.stock
-            else:
-                dest_stock_before = 0
-                dest_stock_after = winner.allocated_qty
-                dest_inv = ProductInventory(
-                    hub_id=dest_hub_id,
-                    product_id=auction.product_id,
-                    stock=winner.allocated_qty,
-                )
-                db.add(dest_inv)
+        # Automatically create Shipment in PENDING_FULFILLMENT state
+        created_shipment = await ShipmentService.create_shipment_for_order(
+            db=db,
+            order=order,
+            order_item=order_item,
+            seller_type="PARTNER" if auction.auction_type == AuctionType.PARTNER_TO_DEALER else "DEALER",
+            partner_id=auction.partner_id if auction.auction_type == AuctionType.PARTNER_TO_DEALER else None,
+            dealer_id=auction.dealer_id if auction.auction_type == AuctionType.DEALER_TO_CUSTOMER else None,
+            destination_hub_id=reg.delivery_hub_id if (reg and auction.auction_type == AuctionType.PARTNER_TO_DEALER) else None,
+        )
 
-            db.add(
-                StockMovement(
-                    product_id=auction.product_id,
-                    movement_type=MovementType.RESTOCK,
-                    quantity=winner.allocated_qty,
-                    stock_before=dest_stock_before,
-                    stock_after=dest_stock_after,
-                    reference_id=formal_order_id,
-                    reference_type="auction_winner_delivery",
-                    hub_id=dest_hub_id,
-                    user_id=None,
-                    notes=f"Auction stock-in: Credited {winner.allocated_qty} units won in Type A auction #{auction.id} (Order #{formal_order_id}) to Dealer Hub #{dest_hub_id}",
-                )
+        # For Type A (Partner -> Dealer): create PartnerSettlement in PENDING_RECEIPT state
+        if auction.auction_type == AuctionType.PARTNER_TO_DEALER:
+            from services.partner_settlement_service import PartnerSettlementService
+            await PartnerSettlementService.create_pending_settlement(
+                db=db,
+                order=order,
+                order_item=order_item,
+                shipment=created_shipment,
             )
 
         winner.order_id = formal_order_id
@@ -1945,10 +2255,38 @@ class AuctionService:
         if winner.bid:
             winner.bid.order_id = formal_order_id
 
+        # Send post-win & order notifications
+        try:
+            buyer_user_id = reg.bidder_user_id if reg and winner.bidder_type == BidderType.DEALER else None
+            await AppNotificationService.create_notification(
+                db=db,
+                user_id=buyer_user_id,
+                customer_id=winner.customer_id,
+                type=NotificationType.ORDER_CONFIRMED,
+                title=f"Order Confirmed: {order.order_number}",
+                message=f"Your auction payment is verified and order {order.order_number} (Invoice {inv_num}) is confirmed.",
+                data={"order_id": formal_order_id, "order_number": order.order_number, "invoice_number": inv_num},
+            )
+            if auction.creator_id:
+                await AppNotificationService.create_notification(
+                    db=db,
+                    user_id=auction.creator_id,
+                    type=(
+                        NotificationType.NEW_DEALER_ORDER
+                        if auction.auction_type == AuctionType.PARTNER_TO_DEALER
+                        else NotificationType.NEW_CUSTOMER_ORDER
+                    ),
+                    title=f"New Auction Order: {order.order_number}",
+                    message=f"Winner completed payment for {winner.allocated_qty} units. Order {order.order_number} is awaiting fulfillment.",
+                    data={"order_id": formal_order_id, "order_number": order.order_number, "auction_id": str(auction.id)},
+                )
+        except Exception as ne:
+            logger.warning(f"Could not send order confirmation notifications: {ne}")
+
         await db.commit()
         await db.refresh(winner)
         logger.info(
-            f"Winner #{winner.id} converted to order #{formal_order_id}. Physical inventory deducted: {winner.allocated_qty}."
+            f"Winner #{winner.id} converted to order #{formal_order_id} with invoice {inv_num} & PENDING_FULFILLMENT shipment."
         )
         return winner
 

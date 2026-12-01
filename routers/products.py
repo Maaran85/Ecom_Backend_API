@@ -1484,9 +1484,9 @@ async def get_products(
                 else:
                     d_check = await db.execute(select(DealerModel.id).where(DealerModel.user_id == current_user.id))
                     target_dealer_id = d_check.scalar_one_or_none()
-        elif current_user.partner_id is not None or current_user.role in partner_roles:
+        elif getattr(current_user, 'partner_id', None) is not None or current_user.role in partner_roles:
             if my_products:
-                target_partner_id = current_user.partner_id
+                target_partner_id = getattr(current_user, 'partner_id', None)
 
     query = (
         select(ProductModel)
@@ -1720,9 +1720,9 @@ async def search_products(
                 else:
                     d_check = await db.execute(select(DealerModel.id).where(DealerModel.user_id == user.id))
                     target_dealer_id = d_check.scalar_one_or_none()
-        elif user.partner_id is not None or user.role in partner_roles:
+        elif getattr(user, 'partner_id', None) is not None or user.role in partner_roles:
             if my_products:
-                target_partner_id = user.partner_id
+                target_partner_id = getattr(user, 'partner_id', None)
 
     # Save search history if user is logged in and query is provided
     if user and getattr(user, 'is_customer', False) and search_term:

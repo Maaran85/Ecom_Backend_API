@@ -90,12 +90,38 @@ async def cancel_order(
         item.status = OrderStatus.CANCELLED.value
     
     # Restore hub product stock (from order items)
+    restore_hub_override = None
+    if order.is_auction_order and order.auction_id:
+        from models.auction import Auction, AuctionWinner
+        auc_res = await db.execute(select(Auction).where(Auction.id == order.auction_id))
+        auc_obj = auc_res.scalar_one_or_none()
+        if auc_obj and auc_obj.hub_id:
+            restore_hub_override = auc_obj.hub_id
+        if order.auction_winner_id:
+            w_res = await db.execute(select(AuctionWinner).where(AuctionWinner.id == order.auction_winner_id))
+            w_obj = w_res.scalar_one_or_none()
+            if w_obj:
+                w_obj.is_defaulted = True
+        from models.shipment import Shipment, ShipmentStatus, ShipmentTrackingEvent
+        sh_res = await db.execute(select(Shipment).where(Shipment.order_id == order.id))
+        for sh in sh_res.scalars().all():
+            sh.shipment_status = ShipmentStatus.CANCELLED.value
+            db.add(ShipmentTrackingEvent(
+                shipment_id=sh.id,
+                status=ShipmentStatus.CANCELLED.value,
+                remarks=f"Order cancelled: {cancel_data.reason}",
+                event_source="SYSTEM",
+            ))
+        from services.partner_settlement_service import PartnerSettlementService
+        await PartnerSettlementService.cancel_settlement_for_order(db, order.id)
+
     for item in order.items:
-        if item.hub_id:
+        target_hub_id = restore_hub_override or item.hub_id
+        if target_hub_id:
             from models.inventory import ProductInventory, StockMovement, MovementType
             inv_result = await db.execute(
                 select(ProductInventory)
-                .where(ProductInventory.product_id == item.product_id, ProductInventory.hub_id == item.hub_id)
+                .where(ProductInventory.product_id == item.product_id, ProductInventory.hub_id == target_hub_id)
                 .with_for_update()
             )
             inv = inv_result.scalar_one_or_none()
@@ -111,7 +137,7 @@ async def cancel_order(
                     stock_after=stock_after,
                     reference_id=order.id,
                     reference_type="order",
-                    hub_id=item.hub_id,
+                    hub_id=target_hub_id,
                     user_id=current_user.id if hasattr(current_user, 'id') else None,
                     notes=f"Restored {item.quantity} units for cancelled Order #{order.id}"
                 ))

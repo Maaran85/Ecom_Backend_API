@@ -29,11 +29,14 @@ class OrderStatus(str, enum.Enum):
     PROCESSING = "processing"
     PACKAGING = "packaging"
     PACKED = "packed"
+    READY_FOR_DISPATCH = "ready_for_dispatch"
     AT_HUB = "at_hub"
     DISPATCHED = "dispatched"
     SHIPPED = "shipped"
+    IN_TRANSIT = "in_transit"
     OUT_FOR_DELIVERY = "out_for_delivery"
     DELIVERED = "delivered"
+    COMPLETED = "completed"
     UNDELIVERED = "undelivered"
     CANCELLED = "cancelled"
     REJECTED = "rejected"
@@ -76,6 +79,10 @@ class Order(Base):
     status = Column(SQLEnum(OrderStatus), default=OrderStatus.PENDING)
     payment_method = Column(String, default="COD")
     is_auction_order = Column(Boolean, default=False)
+    auction_id = Column(UUID(as_uuid=True), ForeignKey("auctions.id", ondelete="SET NULL"), nullable=True, index=True)
+    auction_winner_id = Column(UUID(as_uuid=True), ForeignKey("auction_winners.id", ondelete="SET NULL"), nullable=True, index=True)
+    partner_id = Column(Integer, ForeignKey("partners.id", ondelete="SET NULL"), nullable=True, index=True)
+    delivery_hub_id = Column(Integer, ForeignKey("delivery_hubs.id", ondelete="SET NULL"), nullable=True, index=True)
     
     # (Overall payment status removed from order level, now moved to item level)
     
@@ -116,6 +123,8 @@ class Order(Base):
     coupon = relationship("Coupon", backref="orders")
     customer = relationship("CustomerUser", backref="orders", foreign_keys=[customer_id])
     buyer_dealer = relationship("Dealer", foreign_keys=[buyer_dealer_id])
+    partner = relationship("Partner", foreign_keys=[partner_id])
+    delivery_hub = relationship("DeliveryHub", foreign_keys=[delivery_hub_id])
     referrer = relationship("CustomerUser", foreign_keys=[referrer_id])
     payment = relationship("Payment", back_populates="order", uselist=False)
     returns = relationship("OrderReturn", back_populates="order", cascade="all, delete-orphan", foreign_keys="OrderReturn.order_id")

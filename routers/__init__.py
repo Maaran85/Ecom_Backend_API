@@ -36,6 +36,8 @@ from .reports import router as reports_router
 from .billing_slabs import router as billing_slabs_router
 from .auction import router as unified_auction_router
 from .partner_warehouses import router as partner_warehouses_router
+from .shipments import router as shipments_router
+from .partner_settlements import router as partner_settlements_router
 
 __all__ = [
     "auth_router", "products_router", "cart_router",

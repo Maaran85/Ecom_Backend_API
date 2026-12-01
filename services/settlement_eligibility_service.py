@@ -6,7 +6,7 @@ from sqlalchemy import select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from models import OrderItem, Order, Product, Dealer, OrderReturn, DealerRemittance
+from models import OrderItem, Order, Product, Dealer, OrderReturn, DealerRemittance, DeliveryHub
 from models.cart import OrderStatus
 from models.order_return import ReturnStatus
 from models.settlement import Settlement, SettlementItem
@@ -108,9 +108,11 @@ async def get_eligible_order_items(
         select(OrderItem, Order, Product, Dealer)
         .join(Order, Order.id == OrderItem.order_id)
         .join(Product, Product.id == OrderItem.product_id)
-        .join(Dealer, Dealer.id == Product.dealer_id)
+        .outerjoin(DeliveryHub, DeliveryHub.id == OrderItem.hub_id)
+        .join(Dealer, or_(Dealer.id == Product.dealer_id, Dealer.id == DeliveryHub.dealer_id))
         .where(
-            Order.status == OrderStatus.DELIVERED,
+            Order.buyer_dealer_id.is_(None),
+            Order.status.in_([OrderStatus.DELIVERED, OrderStatus.COMPLETED]),
             Order.delivered_at.isnot(None),
             OrderItem.status == OrderStatus.DELIVERED.value,
             OrderItem.id.not_in(claimed),

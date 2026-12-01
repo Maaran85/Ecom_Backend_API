@@ -1,6 +1,7 @@
 fastapi
 uvicorn[standard]
-sqlalchemy
+sqlalchemy[asyncio]
+greenlet
 asyncpg
 alembic
 pydantic-settings
@@ -15,3 +16,4 @@ sqlalchemy-utils
 cryptography
 tzdata
 razorpay
+reportlab

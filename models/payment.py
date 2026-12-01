@@ -18,6 +18,7 @@ class PaymentStatus(str, enum.Enum):
     SUCCESS = "success"
     FAILED = "failed"
     REFUNDED = "refunded"
+    REFUND_PENDING = "refund_pending"
     PARTIALLY_REFUNDED = "partially_refunded"
 
 class Payment(Base):
@@ -27,6 +28,7 @@ class Payment(Base):
     order_id = Column(Integer, ForeignKey("orders.id", ondelete="CASCADE"), unique=True, nullable=True)
     payment_purpose = Column(String(50), default="ORDER_PAYMENT", nullable=False)
     auction_registration_id = Column(UUID(as_uuid=True), ForeignKey("unified_auction_registrations.id", ondelete="SET NULL"), nullable=True, index=True)
+    auction_winner_id = Column(UUID(as_uuid=True), ForeignKey("auction_winners.id", ondelete="SET NULL"), nullable=True, index=True)
     
     # Payment details
     amount = Column(Float, nullable=False)
@@ -51,10 +53,13 @@ class Payment(Base):
     
     # Failure details
     failure_reason = Column(String, nullable=True)
+    verification_status = Column(String(30), nullable=True)  # PENDING, VERIFIED, FAILED
     
     # Refund details
     refund_amount = Column(Float, default=0.0)
     refund_reason = Column(String, nullable=True)
+    refund_transaction_id = Column(String(100), nullable=True, index=True)
+    refund_status = Column(String(30), nullable=True)  # REFUND_PENDING, REFUNDED, FAILED
     refunded_at = Column(DateTime(timezone=True), nullable=True)
     
     # Timestamps

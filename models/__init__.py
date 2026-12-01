@@ -3,6 +3,8 @@ from .customer_user import CustomerUser
 from .product import Category, Product, CategoryAttribute, Brand, SubcategoryBrand
 from .cart import CartItem, Order, OrderItem, OrderStatus
 from .invoice import OrderInvoice
+from .shipment import Shipment, ShipmentTrackingEvent, ShipmentStatus
+from .partner_settlement import PartnerSettlement, PartnerSettlementStatus
 from .dealer import Dealer
 from .address import Address, AddressType
 from .review import Review, ReviewVote

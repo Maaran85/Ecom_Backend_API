@@ -274,7 +274,7 @@ class UnifiedAuctionBid(Base):
     registration = relationship("UnifiedAuctionRegistration", back_populates="bids")
     customer = relationship("CustomerUser")
     dealer = relationship("Dealer")
-    order = relationship("Order")
+    order = relationship("Order", foreign_keys=[order_id])
 
 
 class AuctionAllocationSnapshot(Base):
@@ -342,7 +342,7 @@ class AuctionWinner(Base):
     registration = relationship("UnifiedAuctionRegistration")
     customer = relationship("CustomerUser")
     dealer = relationship("Dealer")
-    order = relationship("Order")
+    order = relationship("Order", foreign_keys=[order_id])
 
 
 # Backward-compatible aliases for developers importing from models.auction

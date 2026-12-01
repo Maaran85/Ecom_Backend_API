@@ -1,6 +1,7 @@
 from uuid import UUID
 from typing import List, Optional, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
@@ -539,5 +540,270 @@ async def get_public_live_state(
         db=db,
         auction_id=auction_id,
     )
+
+
+class BalancePaymentVerifyPayload(BaseModel):
+    payment_id: Optional[int] = None
+    gateway_order_id: Optional[str] = None
+    gateway_payment_id: Optional[str] = None
+    signature: Optional[str] = None
+    simulate_success: Optional[bool] = None
+
+
+@router.post("/winners/{winner_id}/balance-payment-intent")
+async def initiate_winner_balance_payment_endpoint(
+    winner_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    winner, payment = await AuctionService.initiate_winner_balance_payment(
+        db=db,
+        winner_id=winner_id,
+        current_user=current_user,
+    )
+    return {
+        "winner_id": str(winner.id),
+        "auction_id": str(winner.auction_id),
+        "balance_payable": float(winner.balance_payable),
+        "payment_status": winner.payment_status.value,
+        "order_id": winner.order_id,
+        "payment_intent": {
+            "payment_id": payment.id,
+            "transaction_id": payment.transaction_id,
+            "gateway_order_id": payment.gateway_order_id,
+            "provider": payment.payment_gateway,
+            "amount": float(payment.amount),
+            "currency": payment.currency,
+            "status": payment.status.value,
+        } if payment else None,
+    }
+
+
+@router.post("/winners/{winner_id}/verify-balance-payment")
+async def verify_winner_balance_payment_endpoint(
+    winner_id: UUID,
+    payload: BalancePaymentVerifyPayload,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    winner, payment = await AuctionService.verify_winner_balance_payment(
+        db=db,
+        winner_id=winner_id,
+        current_user=current_user,
+        payment_id=payload.payment_id,
+        gateway_order_id=payload.gateway_order_id,
+        gateway_payment_id=payload.gateway_payment_id,
+        signature=payload.signature,
+        simulate_success=payload.simulate_success,
+    )
+    return {
+        "message": "Balance payment verified and order created successfully",
+        "winner_id": str(winner.id),
+        "order_id": winner.order_id,
+        "payment_status": winner.payment_status.value,
+        "payment_id": payment.id,
+        "transaction_id": payment.transaction_id,
+        "verification_status": payment.verification_status,
+    }
+
+
+def _serialize_type_a_order(order: Any) -> dict:
+    item = order.items[0] if order.items else None
+    shipment = order.shipments[0] if getattr(order, "shipments", None) else None
+    invoice = order.invoices[0] if getattr(order, "invoices", None) else None
+    ps = getattr(order, "partner_settlement", None)
+    return {
+        "id": order.id,
+        "order_number": order.order_number,
+        "auction_id": str(order.auction_id) if order.auction_id else None,
+        "auction_winner_id": str(order.auction_winner_id) if order.auction_winner_id else None,
+        "partner_id": order.partner_id,
+        "partner_name": order.partner.partner_name if getattr(order, "partner", None) else None,
+        "buyer_dealer_id": str(order.buyer_dealer_id) if order.buyer_dealer_id else None,
+        "dealer_name": order.buyer_dealer.business_name if getattr(order, "buyer_dealer", None) else None,
+        "delivery_hub_id": order.delivery_hub_id,
+        "delivery_hub_name": order.delivery_hub.name if getattr(order, "delivery_hub", None) else None,
+        "product_id": str(item.product_id) if item else None,
+        "product_name": item.product.name if (item and item.product) else None,
+        "quantity": item.quantity if item else 0,
+        "unit_price": float(item.price) if item else 0.0,
+        "subtotal": float(order.subtotal),
+        "deposit_applied": float(order.deposit_applied or 0.0),
+        "total_amount": float(order.total_amount),
+        "tax_amount": float(order.tax_amount or 0.0),
+        "cgst_amount": float(order.cgst_amount or 0.0),
+        "sgst_amount": float(order.sgst_amount or 0.0),
+        "igst_amount": float(order.igst_amount or 0.0),
+        "status": order.status.value if hasattr(order.status, "value") else str(order.status),
+        "payment_method": order.payment_method,
+        "tax_invoice_no": invoice.invoice_number if invoice else order.tax_invoice_no,
+        "created_at": order.created_at,
+        "delivered_at": order.delivered_at,
+        "shipment": {
+            "id": str(shipment.id),
+            "shipment_status": shipment.shipment_status,
+            "delivery_method": getattr(shipment, "delivery_method", "COURIER"),
+            "courier_provider": shipment.courier_provider,
+            "courier_name": shipment.courier_name,
+            "awb_number": shipment.awb_number,
+            "tracking_url": shipment.tracking_url,
+            "weight_kg": shipment.weight_kg,
+            "dimensions": shipment.dimensions,
+            "package_notes": shipment.package_notes,
+            "dispatched_at": shipment.dispatched_at,
+            "dispatched_by": getattr(shipment, "dispatched_by", None),
+            "estimated_delivery": shipment.estimated_delivery,
+            "delivered_at": shipment.delivered_at,
+            "receipt_confirmed_at": shipment.receipt_confirmed_at,
+            "received_qty": shipment.received_qty,
+            "tracking_events": [
+                {
+                    "id": str(ev.id),
+                    "status": ev.status,
+                    "event_location": ev.event_location,
+                    "remarks": ev.remarks,
+                    "event_source": ev.event_source,
+                    "event_timestamp": ev.event_timestamp,
+                }
+                for ev in (shipment.tracking_events or [])
+            ],
+        } if shipment else None,
+        "partner_settlement": {
+            "id": str(ps.id),
+            "settlement_number": ps.settlement_number,
+            "eligibility_status": ps.eligibility_status,
+            "ordered_qty": ps.ordered_qty,
+            "accepted_qty": ps.accepted_qty,
+            "gross_order_amount": ps.gross_order_amount,
+            "total_deductions": ps.total_deductions,
+            "net_settlement_amount": ps.net_settlement_amount,
+            "payment_reference": ps.payment_reference,
+            "paid_at": ps.paid_at,
+        } if ps else None,
+    }
+
+
+@router.get("/orders/partner")
+async def list_partner_type_a_orders(
+    status_filter: Optional[str] = Query(None, alias="status"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload, joinedload
+    from models.cart import Order, OrderItem
+    from models.shipment import Shipment
+    from models.user import UserRole
+
+    is_admin = current_user.role in [UserRole.ADMIN, UserRole.SUPER_ADMIN]
+    is_partner = current_user.partner_id is not None or str(current_user.role.value).startswith("partner")
+    if not is_admin and not is_partner:
+        raise HTTPException(status_code=403, detail="Only partner or admin users can view Type A partner orders")
+
+    q = (
+        select(Order)
+        .options(
+            selectinload(Order.items).joinedload(OrderItem.product),
+            selectinload(Order.shipments).selectinload(Shipment.tracking_events),
+            selectinload(Order.invoices),
+            selectinload(Order.partner_settlement),
+            joinedload(Order.buyer_dealer),
+            joinedload(Order.partner),
+            joinedload(Order.delivery_hub),
+        )
+        .where(Order.is_auction_order == True, Order.buyer_dealer_id.isnot(None))
+        .order_by(Order.created_at.desc())
+    )
+    if not is_admin and current_user.partner_id:
+        q = q.where(Order.partner_id == current_user.partner_id)
+
+    res = await db.execute(q)
+    orders = res.scalars().all()
+    if status_filter:
+        orders = [o for o in orders if (o.status.value if hasattr(o.status, "value") else str(o.status)).lower() == status_filter.lower()]
+    return [_serialize_type_a_order(o) for o in orders]
+
+
+@router.get("/orders/dealer-b2b")
+async def list_dealer_type_a_orders(
+    status_filter: Optional[str] = Query(None, alias="status"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload, joinedload
+    from models.cart import Order, OrderItem
+    from models.shipment import Shipment
+
+    dealer = await AuctionService.get_dealer_for_user(current_user, db)
+    if not dealer:
+        raise HTTPException(status_code=403, detail="Dealer profile not found")
+
+    q = (
+        select(Order)
+        .options(
+            selectinload(Order.items).joinedload(OrderItem.product),
+            selectinload(Order.shipments).selectinload(Shipment.tracking_events),
+            selectinload(Order.invoices),
+            selectinload(Order.partner_settlement),
+            joinedload(Order.buyer_dealer),
+            joinedload(Order.partner),
+            joinedload(Order.delivery_hub),
+        )
+        .where(Order.is_auction_order == True, Order.buyer_dealer_id == dealer.id)
+        .order_by(Order.created_at.desc())
+    )
+    res = await db.execute(q)
+    orders = res.scalars().all()
+    if status_filter:
+        orders = [o for o in orders if (o.status.value if hasattr(o.status, "value") else str(o.status)).lower() == status_filter.lower()]
+    return [_serialize_type_a_order(o) for o in orders]
+
+
+@router.get("/orders/{order_id}")
+async def get_type_a_order_detail(
+    order_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload, joinedload
+    from models.cart import Order, OrderItem
+    from models.shipment import Shipment
+    from models.user import UserRole
+
+    q = (
+        select(Order)
+        .options(
+            selectinload(Order.items).joinedload(OrderItem.product),
+            selectinload(Order.shipments).selectinload(Shipment.tracking_events),
+            selectinload(Order.invoices),
+            selectinload(Order.partner_settlement),
+            joinedload(Order.buyer_dealer),
+            joinedload(Order.partner),
+            joinedload(Order.delivery_hub),
+        )
+        .where(Order.id == order_id)
+    )
+    res = await db.execute(q)
+    order = res.scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    is_customer = getattr(current_user, "is_customer", False) or not hasattr(current_user, "role")
+    authorized = False
+    if is_customer:
+        authorized = (order.customer_id == current_user.id)
+    elif current_user.role in [UserRole.ADMIN, UserRole.SUPER_ADMIN]:
+        authorized = True
+    elif order.partner_id and current_user.partner_id == order.partner_id:
+        authorized = True
+    else:
+        dealer = await AuctionService.get_dealer_for_user(current_user, db)
+        if dealer and order.buyer_dealer_id == dealer.id:
+            authorized = True
+    if not authorized:
+        raise HTTPException(status_code=403, detail="Not authorized to view this order")
+    return _serialize_type_a_order(order)
 
 
