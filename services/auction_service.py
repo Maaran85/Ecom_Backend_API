@@ -1,10 +1,10 @@
 import uuid
 from uuid import UUID
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, date, time, timezone, timedelta
 from typing import Optional, List, Dict, Any, Tuple
 import logging
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, and_, or_, update
+from sqlalchemy import select, func, and_, or_, update, cast, String
 from sqlalchemy.orm import selectinload, joinedload
 from decimal import Decimal, ROUND_HALF_UP
 from sqlalchemy.exc import IntegrityError
@@ -136,44 +136,46 @@ class AuctionService:
         is_dealer_role = user.role in DEALER_ROLES or user.dealer_id is not None
 
         if auction_type == AuctionType.PARTNER_TO_DEALER:
-            # Must be a Partner or Admin. Dealers and Customers are prohibited.
+            # Must be Admin (Partner) or Partner staff. Dealers and Super Admin are prohibited.
             if is_dealer_role:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Dealers cannot create Partner to Dealer (Type A) auctions. Only platform administrators and partners can create Type A auctions.",
+                    detail="Dealers cannot create Partner to Dealer (Type A) auctions. Only Admin (Partner) can create Type A auctions.",
+                )
+            if user.role == UserRole.SUPER_ADMIN:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Super Admin cannot create or own Type A auctions. Only Admin (Partner) can create Type A auctions.",
                 )
 
+            is_admin_partner = user.role in [UserRole.ADMIN, UserRole.ADMIN_USER]
             is_partner_role = (
                 user.partner_id is not None
                 or str(user.role.value).startswith("partner")
             )
-            if not is_admin and not is_partner_role:
+            if not is_admin_partner and not is_partner_role:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Only partners or administrators can create Partner to Dealer auctions",
+                    detail="Only Admin (Partner) or authorized partner users can create Partner to Dealer auctions",
                 )
 
-            if not is_admin:
-                # Enforce partner ownership: cannot forge partner_id
-                if not user.partner_id:
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="User is not associated with an active partner organization",
-                    )
-                if requested_partner_id and requested_partner_id != user.partner_id:
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="Partners cannot create auctions under another partner's identity",
-                    )
-                partner_id = user.partner_id
-                creator_role = "PARTNER"
+            if is_admin_partner and not user.partner_id:
+                from core.platform_resolver import resolve_admin_partner_id
+                partner_id = await resolve_admin_partner_id(db, user)
+            elif not user.partner_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="User is not associated with an active partner organization",
+                )
             else:
-                partner_id = requested_partner_id or user.partner_id
-                if not partner_id:
-                    from core.platform_resolver import get_or_create_canonical_mulikart_partner
-                    canonical_partner = await get_or_create_canonical_mulikart_partner(db)
-                    partner_id = canonical_partner.id
-                creator_role = "ADMIN"
+                partner_id = user.partner_id
+
+            if requested_partner_id and requested_partner_id != partner_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Partners cannot create auctions under another partner's identity",
+                )
+            creator_role = "PARTNER"
 
             # Verify partner exists and is active
             if partner_id:
@@ -512,47 +514,18 @@ class AuctionService:
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Delivery hub #{hub_id} not found or inactive",
                 )
-            if creator_role == "ADMIN":
-                from core.platform_resolver import get_or_create_canonical_central_warehouse
-                canonical_hub = await get_or_create_canonical_central_warehouse(db)
-                if hub.id != canonical_hub.id:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=f"MuliKart platform auctions must use the designated Central Auction Warehouse #{canonical_hub.id} ('{canonical_hub.name}'). Hub #{hub.id} is not permitted."
-                    )
-            elif creator_role == "DEALER":
-                if not dealer_id or hub.dealer_id != dealer_id:
+            if creator_role == "DEALER":
+                if not dealer_id or hub.dealer_id != dealer_id or hub.partner_id is not None:
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="Delivery hub does not belong to your dealership",
                     )
-            elif creator_role == "PARTNER" and partner_id:
-                from core.platform_resolver import (
-                    get_or_create_canonical_mulikart_partner,
-                    get_or_create_canonical_central_warehouse,
-                )
-                canonical_partner = await get_or_create_canonical_mulikart_partner(db)
-                if partner_id == canonical_partner.id:
-                    canonical_hub = await get_or_create_canonical_central_warehouse(db)
-                    if hub.id != canonical_hub.id:
-                        raise HTTPException(
-                            status_code=status.HTTP_400_BAD_REQUEST,
-                            detail=f"MuliKart platform auctions must use the designated Central Auction Warehouse #{canonical_hub.id} ('{canonical_hub.name}'). Hub #{hub.id} is not permitted."
-                        )
-                else:
-                    if hub.partner_id is not None and hub.partner_id != partner_id:
-                        raise HTTPException(
-                            status_code=status.HTTP_400_BAD_REQUEST,
-                            detail="Delivery hub is not authorized for this partner",
-                        )
-                    if hub.dealer_id is not None:
-                        d_res = await db.execute(select(Dealer).where(Dealer.id == hub.dealer_id))
-                        dealer_obj = d_res.scalar_one_or_none()
-                        if dealer_obj and dealer_obj.partner_id is not None and dealer_obj.partner_id != partner_id:
-                            raise HTTPException(
-                                status_code=status.HTTP_400_BAD_REQUEST,
-                                detail="Delivery hub belongs to a dealer affiliated with another partner",
-                            )
+            elif creator_role == "PARTNER":
+                if not partner_id or hub.partner_id != partner_id or hub.dealer_id is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Delivery hub does not belong to your partner organization",
+                    )
 
         # 4. Inventory check: uncommitted stock (physical minus active/published auction commitments) must cover total_qty
         physical_stock, committed_stock, available_stock = await cls.get_available_uncommitted_inventory(
@@ -652,6 +625,7 @@ class AuctionService:
         if auction.status == AuctionStatus.PUBLISHED:
             if now_utc >= end_utc:
                 auction.status = AuctionStatus.CLOSED
+                auction.closed_at = auction.closed_at or now_utc
                 changed = True
             elif now_utc >= start_utc:
                 auction.status = AuctionStatus.ACTIVE
@@ -660,6 +634,7 @@ class AuctionService:
         elif auction.status == AuctionStatus.ACTIVE:
             if now_utc >= end_utc:
                 auction.status = AuctionStatus.CLOSED
+                auction.closed_at = auction.closed_at or now_utc
                 changed = True
 
         return changed
@@ -716,66 +691,37 @@ class AuctionService:
         )
 
         resolved_hub_id = data.hub_id
-        if creator_role == "ADMIN" or (auction_type == AuctionType.PARTNER_TO_DEALER and (partner_id is None or creator_role == "ADMIN")):
-            from core.platform_resolver import (
-                get_or_create_canonical_mulikart_partner,
-                get_or_create_canonical_central_warehouse,
-            )
-            canonical_partner = await get_or_create_canonical_mulikart_partner(db)
-            canonical_hub = await get_or_create_canonical_central_warehouse(db)
-            if data.hub_id and data.hub_id != canonical_hub.id:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"MuliKart platform auctions must use the designated Central Auction Warehouse #{canonical_hub.id} ('{canonical_hub.name}'). Hub #{data.hub_id} is not permitted."
-                )
-            resolved_hub_id = canonical_hub.id
-        elif auction_type == AuctionType.PARTNER_TO_DEALER:
-            from core.platform_resolver import get_or_create_canonical_mulikart_partner
-            canonical_partner = await get_or_create_canonical_mulikart_partner(db)
-            if partner_id == canonical_partner.id:
-                from core.platform_resolver import get_or_create_canonical_central_warehouse
-                canonical_hub = await get_or_create_canonical_central_warehouse(db)
-                if data.hub_id and data.hub_id != canonical_hub.id:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=f"MuliKart platform auctions must use the designated Central Auction Warehouse #{canonical_hub.id} ('{canonical_hub.name}'). Hub #{data.hub_id} is not permitted."
-                    )
-                resolved_hub_id = canonical_hub.id
-            elif resolved_hub_id is None and partner_id:
-                # Find partner's primary warehouse or first warehouse
+        if auction_type == AuctionType.PARTNER_TO_DEALER:
+            if resolved_hub_id is None:
                 p_hub_res = await db.execute(
                     select(DeliveryHub.id).where(
                         DeliveryHub.partner_id == partner_id,
+                        DeliveryHub.dealer_id.is_(None),
                         DeliveryHub.is_active == True,
-                    ).order_by(DeliveryHub.is_primary.desc())
+                        DeliveryHub.is_primary == True,
+                    )
                 )
                 resolved_hub_id = p_hub_res.scalars().first()
+                if not resolved_hub_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="No default auction warehouse is configured for your partner account. Please designate a default warehouse in Warehouse Management before creating an auction.",
+                    )
         elif creator_role == "DEALER" and resolved_hub_id is None:
-            if dealer_id:
-                # First check if dealer has stock at any of their hubs for this product
-                dealer_hub_res = await db.execute(
-                    select(DeliveryHub.id)
-                    .join(ProductInventory, ProductInventory.hub_id == DeliveryHub.id)
-                    .where(
-                        DeliveryHub.dealer_id == dealer_id,
-                        DeliveryHub.is_active == True,
-                        ProductInventory.product_id == data.product_id,
-                        ProductInventory.stock > 0,
-                    )
-                    .order_by(DeliveryHub.is_primary.desc())
+            d_hub_res = await db.execute(
+                select(DeliveryHub.id).where(
+                    DeliveryHub.dealer_id == dealer_id,
+                    DeliveryHub.partner_id.is_(None),
+                    DeliveryHub.is_active == True,
+                    DeliveryHub.is_primary == True,
                 )
-                found_hub_id = dealer_hub_res.scalars().first()
-                if found_hub_id:
-                    resolved_hub_id = found_hub_id
-                else:
-                    # Fallback to dealer's primary hub or first active hub
-                    d_hub_res = await db.execute(
-                        select(DeliveryHub.id).where(
-                            DeliveryHub.dealer_id == dealer_id,
-                            DeliveryHub.is_active == True,
-                        ).order_by(DeliveryHub.is_primary.desc())
-                    )
-                    resolved_hub_id = d_hub_res.scalars().first()
+            )
+            resolved_hub_id = d_hub_res.scalars().first()
+            if not resolved_hub_id:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="No default auction warehouse is configured for your dealership. Please designate a default warehouse in Hub Management before creating an auction.",
+                )
 
         # 2. Timing and pricing validation
         cls.validate_timing_and_pricing(
@@ -845,6 +791,10 @@ class AuctionService:
         status_filter: Optional[AuctionStatus] = None,
         auction_type_filter: Optional[AuctionType] = None,
         product_id_filter: Optional[UUID] = None,
+        phase_filter: Optional[str] = None,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        search: Optional[str] = None,
         skip: int = 0,
         limit: int = 50,
     ) -> List[AuctionListItemResponse]:
@@ -926,6 +876,60 @@ class AuctionService:
         if product_id_filter:
             query = query.where(Auction.product_id == product_id_filter)
 
+        # Phase filter: ALL, UPCOMING, ONGOING, CONCLUDED, WON
+        if phase_filter:
+            phase_norm = phase_filter.strip().upper()
+            if phase_norm == "UPCOMING":
+                query = query.where(Auction.status.in_([AuctionStatus.SCHEDULED, AuctionStatus.PUBLISHED]))
+            elif phase_norm == "ONGOING":
+                query = query.where(Auction.status == AuctionStatus.ACTIVE)
+            elif phase_norm == "CONCLUDED":
+                query = query.where(Auction.status == AuctionStatus.CLOSED)
+            elif phase_norm == "WON":
+                if current_user and dealer and not is_customer:
+                    won_subq = select(AuctionWinner.auction_id).where(
+                        AuctionWinner.dealer_id == dealer.id,
+                        AuctionWinner.allocated_qty > 0,
+                    )
+                    query = query.where(Auction.status == AuctionStatus.CLOSED, Auction.id.in_(won_subq))
+                elif current_user and is_customer:
+                    won_subq = select(AuctionWinner.auction_id).where(
+                        AuctionWinner.customer_id == current_user.id,
+                        AuctionWinner.allocated_qty > 0,
+                    )
+                    query = query.where(Auction.status == AuctionStatus.CLOSED, Auction.id.in_(won_subq))
+                else:
+                    return []
+            elif phase_norm != "ALL":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid phase filter. Must be one of: ALL, UPCOMING, ONGOING, CONCLUDED, WON",
+                )
+
+        # Date range filter on Auction.scheduled_start_time (UTC day boundaries)
+        if start_date and end_date and end_date < start_date:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="End date cannot be earlier than start date",
+            )
+        if start_date:
+            start_dt = datetime.combine(start_date, time.min, tzinfo=timezone.utc)
+            query = query.where(Auction.scheduled_start_time >= start_dt)
+        if end_date:
+            end_dt = datetime.combine(end_date, time.max, tzinfo=timezone.utc)
+            query = query.where(Auction.scheduled_start_time <= end_dt)
+
+        # Search by auction title, auction ID, or product name
+        if search and search.strip():
+            term = f"%{search.strip()}%"
+            query = query.where(
+                or_(
+                    Auction.title.ilike(term),
+                    cast(Auction.id, String).ilike(term),
+                    Auction.product.has(Product.name.ilike(term)),
+                )
+            )
+
         query = query.offset(skip).limit(limit)
         res = await db.execute(query)
         auctions = res.scalars().unique().all()
@@ -940,10 +944,11 @@ class AuctionService:
         if sync_needed:
             await db.commit()
 
-        # Aggregate registration counts & current user's registration
+        # Aggregate registration counts, current user's registration, and current user's winner records
         auction_ids = [a.id for a in auctions]
         reg_counts = {}
         my_regs = {}
+        my_winners: Dict[UUID, AuctionWinner] = {}
         if auction_ids:
             reg_res = await db.execute(
                 select(
@@ -970,6 +975,19 @@ class AuctionService:
                 my_reg_res = await db.execute(my_reg_query)
                 for mr in my_reg_res.scalars().all():
                     my_regs[mr.auction_id] = mr
+
+                if is_customer or dealer:
+                    win_q = select(AuctionWinner).where(
+                        AuctionWinner.auction_id.in_(auction_ids),
+                        AuctionWinner.allocated_qty > 0,
+                    )
+                    if is_customer:
+                        win_q = win_q.where(AuctionWinner.customer_id == current_user.id)
+                    else:
+                        win_q = win_q.where(AuctionWinner.dealer_id == dealer.id)
+                    win_res = await db.execute(win_q)
+                    for mw in win_res.scalars().all():
+                        my_winners[mw.auction_id] = mw
 
         result = []
         for a in auctions:
@@ -1016,6 +1034,11 @@ class AuctionService:
                 available_actions=actions,
                 my_registration_status=my_regs[a.id].registration_status.value if a.id in my_regs else None,
                 my_deposit_status=my_regs[a.id].deposit_status.value if a.id in my_regs else None,
+                my_winning_qty=my_winners[a.id].allocated_qty if a.id in my_winners else None,
+                my_winning_bid_amount=float(my_winners[a.id].winning_bid_price) if a.id in my_winners else None,
+                my_winner_payment_status=my_winners[a.id].payment_status.value if a.id in my_winners else None,
+                my_winner_id=my_winners[a.id].id if a.id in my_winners else None,
+                my_order_id=my_winners[a.id].order_id if a.id in my_winners else None,
                 created_at=a.created_at,
             )
             result.append(item)
@@ -1273,22 +1296,6 @@ class AuctionService:
         new_end = data.scheduled_end_time if data.scheduled_end_time is not None else auction.scheduled_end_time
         new_product_id = data.product_id if data.product_id is not None else auction.product_id
         new_hub_id = data.hub_id if data.hub_id is not None else auction.hub_id
-
-        # Enforce canonical warehouse for Admin and platform Partner Type A auctions
-        if auction.auction_type == AuctionType.PARTNER_TO_DEALER:
-            from core.platform_resolver import (
-                get_or_create_canonical_mulikart_partner,
-                get_or_create_canonical_central_warehouse,
-            )
-            canonical_partner = await get_or_create_canonical_mulikart_partner(db)
-            if auction.creator_role == "ADMIN" or is_admin or auction.partner_id == canonical_partner.id:
-                canonical_hub = await get_or_create_canonical_central_warehouse(db)
-                if data.hub_id is not None and data.hub_id != canonical_hub.id:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=f"MuliKart platform auctions must use the designated Central Auction Warehouse #{canonical_hub.id} ('{canonical_hub.name}'). Hub #{data.hub_id} is not permitted."
-                    )
-                new_hub_id = canonical_hub.id
 
         # 4. Validate constraints
         cls.validate_timing_and_pricing(
@@ -1610,6 +1617,111 @@ class AuctionService:
             await db.commit()
             logger.info(f"Synchronized {transition_count} auction lifecycle states at {now}")
 
+        # 2. Auto-forfeit winners whose balance payment deadline has expired
+        exp_res = await db.execute(
+            select(AuctionWinner)
+            .options(selectinload(AuctionWinner.auction), selectinload(AuctionWinner.registration))
+            .where(
+                AuctionWinner.payment_status == WinnerPaymentStatus.PENDING,
+                AuctionWinner.is_defaulted == False,
+                AuctionWinner.order_id.is_(None),
+                AuctionWinner.balance_payment_deadline.isnot(None),
+                AuctionWinner.balance_payment_deadline < now,
+            )
+        )
+        expired_winners = exp_res.scalars().all()
+        for w in expired_winners:
+            if w.payment_status == WinnerPaymentStatus.PAID or w.order_id is not None:
+                continue
+            if w.balance_payment_deadline and ensure_utc(w.balance_payment_deadline) >= now:
+                continue
+            w.is_defaulted = True
+            w.deposit_forfeited = True
+            w.payment_status = WinnerPaymentStatus.DEFAULTED
+            w.defaulted_at = now
+            if w.registration:
+                w.registration.deposit_status = DepositPaymentStatus.FORFEITED
+            if w.auction:
+                db.add(
+                    StockMovement(
+                        product_id=w.auction.product_id,
+                        movement_type=MovementType.RELEASE,
+                        quantity=w.allocated_qty,
+                        stock_before=0,
+                        stock_after=0,
+                        reference_id=None,
+                        reference_type="auction_winner_default",
+                        hub_id=w.auction.hub_id,
+                        notes=f"Auto-forfeited expired balance deadline for winner #{w.id}",
+                    )
+                )
+            transition_count += 1
+
+        # 3. T+1 Deposit Refund Sweep for non-participants & non-winners after auction closure
+        from sqlalchemy import func as sa_func
+        t_plus_1_cutoff = now - timedelta(days=1)
+        closed_res = await db.execute(
+            select(Auction).where(
+                Auction.status == AuctionStatus.CLOSED,
+                sa_func.coalesce(Auction.closed_at, Auction.scheduled_end_time) <= t_plus_1_cutoff,
+            )
+        )
+        for ca in closed_res.scalars().all():
+            win_reg_rows = await db.execute(
+                select(AuctionWinner.registration_id).where(AuctionWinner.auction_id == ca.id)
+            )
+            winner_reg_ids = {r[0] for r in win_reg_rows.all()}
+            unrefunded_regs = await db.execute(
+                select(UnifiedAuctionRegistration).where(
+                    UnifiedAuctionRegistration.auction_id == ca.id,
+                    UnifiedAuctionRegistration.deposit_status.in_([
+                        DepositPaymentStatus.PAID,
+                        DepositPaymentStatus.REFUND_PENDING,
+                        DepositPaymentStatus.REFUND_FAILED,
+                    ]),
+                )
+            )
+            for reg in unrefunded_regs.scalars().all():
+                if reg.id in winner_reg_ids:
+                    continue
+                dep_pay = None
+                if reg.payment_id:
+                    dp_res = await db.execute(select(Payment).where(Payment.id == reg.payment_id))
+                    dep_pay = dp_res.scalar_one_or_none()
+                if dep_pay and dep_pay.refund_status != "REFUNDED":
+                    try:
+                        provider = get_payment_provider()
+                        ref_res = await provider.initiate_refund(
+                            gateway_payment_id=dep_pay.transaction_id,
+                            amount_inr=Decimal(str(reg.total_deposit_paid or dep_pay.amount or 0)),
+                            reason=f"T+1 deposit refund for non-winning/non-participating registration #{reg.id}",
+                            simulate_success=True,
+                        )
+                        dep_pay.refund_transaction_id = ref_res.get("refund_transaction_id")
+                        dep_pay.refund_amount = float(ref_res.get("amount", 0.0))
+                        dep_pay.refund_reason = ref_res.get("reason")
+                        dep_pay.refund_status = ref_res.get("refund_status")
+                        if ref_res.get("refunded"):
+                            dep_pay.status = PaymentStatus.REFUNDED
+                            dep_pay.refunded_at = ref_res.get("refunded_at") or now
+                            reg.deposit_status = DepositPaymentStatus.REFUNDED
+                        else:
+                            dep_pay.status = PaymentStatus.REFUND_PENDING
+                            reg.deposit_status = DepositPaymentStatus.REFUND_FAILED
+                    except Exception as re_err:
+                        logger.warning(f"T+1 refund failed for reg #{reg.id}: {re_err}")
+                        dep_pay.status = PaymentStatus.REFUND_PENDING
+                        dep_pay.refund_status = "FAILED"
+                        reg.deposit_status = DepositPaymentStatus.REFUND_FAILED
+                elif dep_pay and dep_pay.refund_status == "REFUNDED":
+                    reg.deposit_status = DepositPaymentStatus.REFUNDED
+                elif not dep_pay:
+                    reg.deposit_status = DepositPaymentStatus.REFUNDED
+                transition_count += 1
+
+        if expired_winners or transition_count > 0:
+            await db.commit()
+
         return transition_count
 
     @staticmethod
@@ -1646,6 +1758,10 @@ class AuctionService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Auction not found")
 
         if auction.status == AuctionStatus.CLOSED:
+            if auction.closed_at is None:
+                auction.closed_at = datetime.now(timezone.utc)
+                await db.commit()
+                await db.refresh(auction)
             return auction
 
         if auction.status not in (AuctionStatus.ACTIVE, AuctionStatus.PUBLISHED):
@@ -1655,7 +1771,9 @@ class AuctionService:
             )
 
         now_utc = datetime.now(timezone.utc)
+        actual_closed_at = ensure_utc(auction.closed_at) or now_utc
         auction.status = AuctionStatus.CLOSED
+        auction.closed_at = actual_closed_at
 
         # 1. Fetch all active bids, ordered by price desc, created_at asc
         bids_res = await db.execute(
@@ -1676,7 +1794,7 @@ class AuctionService:
         # 2. Process winning vs losing bids and create AuctionWinner records
         total_allocated = 0
         payment_period_days = auction.balance_payment_period_days or 15
-        deadline = now_utc + timedelta(days=payment_period_days)
+        deadline = actual_closed_at + timedelta(days=payment_period_days)
 
         for bid in bids:
             if bid.is_winning and bid.allocated_qty > 0:
@@ -1757,12 +1875,32 @@ class AuctionService:
                                 reg.deposit_status = DepositPaymentStatus.REFUNDED
                             else:
                                 dep_pay.status = PaymentStatus.REFUND_PENDING
+                                reg.deposit_status = DepositPaymentStatus.REFUND_PENDING
                         except Exception as re_err:
                             logger.warning(f"Simulated refund failed for reg #{reg.id}: {re_err}")
                             dep_pay.status = PaymentStatus.REFUND_PENDING
                             dep_pay.refund_status = "FAILED"
+                            reg.deposit_status = DepositPaymentStatus.REFUND_FAILED
                     elif not dep_pay:
                         reg.deposit_status = DepositPaymentStatus.REFUNDED
+
+        # 2b. Mark confirmed non-participating PAID registrations as REFUND_PENDING for T+1 refund sweep
+        bid_reg_ids = {b.registration_id for b in bids if b.registration_id is not None}
+        non_part_res = await db.execute(
+            select(UnifiedAuctionRegistration).where(
+                UnifiedAuctionRegistration.auction_id == auction.id,
+                UnifiedAuctionRegistration.deposit_status == DepositPaymentStatus.PAID,
+            )
+        )
+        for reg in non_part_res.scalars().all():
+            if reg.id not in bid_reg_ids:
+                reg.deposit_status = DepositPaymentStatus.REFUND_PENDING
+                if reg.payment_id:
+                    dp_res = await db.execute(select(Payment).where(Payment.id == reg.payment_id))
+                    dep_pay = dp_res.scalar_one_or_none()
+                    if dep_pay and dep_pay.refund_status != "REFUNDED":
+                        dep_pay.status = PaymentStatus.REFUND_PENDING
+                        dep_pay.refund_status = "REFUND_PENDING"
 
         # 3. Calculate unallocated stock and record StockMovement release
         unallocated_stock = max(0, auction.total_qty - total_allocated)
@@ -2038,6 +2176,8 @@ class AuctionService:
         if not winner:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Auction winner record not found")
 
+        await cls._authorize_winner_caller(db, winner, current_user)
+
         if winner.is_defaulted:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -2239,15 +2379,7 @@ class AuctionService:
             destination_hub_id=reg.delivery_hub_id if (reg and auction.auction_type == AuctionType.PARTNER_TO_DEALER) else None,
         )
 
-        # For Type A (Partner -> Dealer): create PartnerSettlement in PENDING_RECEIPT state
-        if auction.auction_type == AuctionType.PARTNER_TO_DEALER:
-            from services.partner_settlement_service import PartnerSettlementService
-            await PartnerSettlementService.create_pending_settlement(
-                db=db,
-                order=order,
-                order_item=order_item,
-                shipment=created_shipment,
-            )
+        # Note: Type A settlement is NA per workbook (partner receives dealer order payment directly)
 
         winner.order_id = formal_order_id
         winner.payment_status = WinnerPaymentStatus.PAID
@@ -2316,13 +2448,18 @@ class AuctionService:
 
         if winner.is_defaulted:
             return winner
-        if winner.order_id is not None:
+        if winner.payment_status == WinnerPaymentStatus.PAID or winner.order_id is not None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot default a winner whose order has already been created",
+                detail="Cannot default a winner whose payment is already completed",
             )
 
         now_utc = datetime.now(timezone.utc)
+        if winner.balance_payment_deadline and ensure_utc(winner.balance_payment_deadline) >= now_utc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot mark winner as defaulted before the balance payment deadline expires",
+            )
         winner.is_defaulted = True
         winner.deposit_forfeited = True
         winner.payment_status = WinnerPaymentStatus.DEFAULTED
@@ -2351,6 +2488,30 @@ class AuctionService:
         await db.commit()
         await db.refresh(winner)
         logger.info(f"Winner #{winner.id} marked DEFAULTED. {winner.allocated_qty} units released back to retail stock.")
+        return winner
+
+    @classmethod
+    async def forfeit_deposit_on_delivery_failure(
+        cls,
+        db: AsyncSession,
+        order_id: int,
+        reason: Optional[str] = None,
+    ) -> Optional[AuctionWinner]:
+        """Forfeits the winner's deposit when an auction shipment is rejected or undeliverable."""
+        w_res = await db.execute(
+            select(AuctionWinner)
+            .options(selectinload(AuctionWinner.registration))
+            .where(AuctionWinner.order_id == order_id)
+        )
+        winner = w_res.scalar_one_or_none()
+        if not winner or winner.deposit_forfeited:
+            return winner
+        winner.deposit_forfeited = True
+        winner.is_defaulted = True
+        winner.defaulted_at = datetime.now(timezone.utc)
+        if winner.registration:
+            winner.registration.deposit_status = DepositPaymentStatus.FORFEITED
+        logger.info(f"Forfeited auction deposit for order #{order_id} (winner #{winner.id}): {reason}")
         return winner
 
     @classmethod
@@ -3438,7 +3599,7 @@ class AuctionService:
                 await AppNotificationService.create_notification(
                     db=db,
                     user_id=bidder_uid,
-                    type=NotificationType.ORDER,
+                    type=NotificationType.ORDER_CONFIRMED,
                     title="Auction Registration Confirmed",
                     message=f"Your registration deposit of ₹{payment.amount} for auction '{reg.auction.title}' was successfully verified.",
                     data={"auction_id": str(reg.auction_id), "registration_id": str(reg.id)},
@@ -4120,29 +4281,65 @@ class AuctionService:
         winner_pay_status = None
         dep_refund_status = None
         ord_id = None
+        ord_num = None
+        inv_num = None
+        win_bid_price = None
+        dep_paid_val = float(reg.total_deposit_paid or 0.0)
+        dep_status_val = reg.deposit_status.value if reg.deposit_status else None
 
         if winner:
+            is_winning = True
+            allocated_qty = winner.allocated_qty
             winner_id = winner.id
             deadline = winner.balance_payment_deadline
             tot_pay = float(winner.total_payable)
             bal_pay = float(winner.balance_payable)
             dep_app = float(winner.deposit_applied)
             winner_pay_status = winner.payment_status.value
+            win_bid_price = float(winner.winning_bid_price)
             ord_id = winner.order_id
-            if winner.is_defaulted:
-                dep_refund_status = "Forfeited"
+            if ord_id:
+                o_res = await db.execute(select(Order).where(Order.id == ord_id))
+                ord_obj = o_res.scalar_one_or_none()
+                if ord_obj:
+                    ord_num = ord_obj.order_number
+                    inv_num = ord_obj.tax_invoice_no
+                if not inv_num:
+                    inv_res = await db.execute(
+                        select(OrderInvoice.invoice_number).where(OrderInvoice.order_id == ord_id)
+                    )
+                    inv_num = inv_res.scalar_one_or_none()
+            if winner.is_defaulted or reg.deposit_status == DepositPaymentStatus.FORFEITED:
+                dep_refund_status = "FORFEITED"
             else:
-                dep_refund_status = "No refund"
-        elif auction.status == AuctionStatus.CLOSED and not is_winning:
-            if reg.deposit_status in (DepositPaymentStatus.PAID, DepositPaymentStatus.REFUNDED):
-                dep_refund_status = "Pending"
+                dep_refund_status = "NO_REFUND"
+        elif auction.status in (AuctionStatus.CLOSED, AuctionStatus.CANCELLED):
+            is_winning = False
+            allocated_qty = 0
+            if reg.deposit_status == DepositPaymentStatus.REFUNDED:
+                dep_refund_status = "REFUNDED"
+            elif reg.deposit_status == DepositPaymentStatus.REFUND_PENDING:
+                dep_refund_status = "REFUND_PENDING"
+            elif reg.deposit_status == DepositPaymentStatus.REFUND_FAILED:
+                dep_refund_status = "REFUND_FAILED"
+            elif reg.deposit_status == DepositPaymentStatus.FORFEITED:
+                dep_refund_status = "FORFEITED"
+            elif reg.deposit_status == DepositPaymentStatus.PAID and dep_paid_val > 0:
+                dep_refund_status = "REFUND_PENDING"
             else:
-                dep_refund_status = "No refund"
+                dep_refund_status = "NO_REFUND"
+
+        if auction.status == AuctionStatus.CLOSED:
+            if winner and winner.allocated_qty > 0:
+                outcome_status = "WON"
+            elif len(all_bids) > 0:
+                outcome_status = "LOST"
+            else:
+                outcome_status = "NO_ALLOCATION"
         elif auction.status == AuctionStatus.CANCELLED:
-            if reg.deposit_status in (DepositPaymentStatus.PAID, DepositPaymentStatus.REFUNDED):
-                dep_refund_status = "Successful"
-            else:
-                dep_refund_status = "No refund"
+            outcome_status = "CANCELLED"
+        else:
+            outcome_status = auction.status.value
 
         return MyBidAllocationResponse(
             auction_id=auction.id,
@@ -4162,6 +4359,12 @@ class AuctionService:
             deposit_refund_status=dep_refund_status,
             winner_payment_status=winner_pay_status,
             order_id=ord_id,
+            winning_bid_price=win_bid_price,
+            deposit_paid=dep_paid_val,
+            deposit_status=dep_status_val,
+            order_number=ord_num,
+            invoice_number=inv_num,
+            outcome_status=outcome_status,
         )
 
     @classmethod

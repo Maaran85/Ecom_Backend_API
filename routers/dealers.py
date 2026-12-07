@@ -464,7 +464,7 @@ async def get_dealer_orders(
         item_match = item_match.join(OrderReturn, or_(OrderReturn.order_item_id == OrderItem.id, OrderReturn.order_item_id.is_(None)))
         item_match = item_match.where(OrderReturn.is_exchange == True)
     elif type == "auction":
-        base_query = base_query.where(Order.is_auction_order == True)
+        base_query = base_query.where(Order.is_auction_order == True, Order.buyer_dealer_id.is_(None))
     elif type == "new":
         pass
 
@@ -927,8 +927,9 @@ async def get_dealer_order_detail(
         # Logistics partners see items assigned to them
         query = query.where(OrderItem.logistics_partner_id == logistics_partner_id)
     if dealer_id:
-        # Dealers see their own products
-        query = query.where(Product.dealer_id == dealer_id)
+        # Dealers see their own products OR orders fulfilled from their own hubs (e.g. Type B auctions of partner products)
+        dealer_hub_subq = select(DeliveryHub.id).where(DeliveryHub.dealer_id == dealer_id)
+        query = query.where(or_(Product.dealer_id == dealer_id, OrderItem.hub_id.in_(dealer_hub_subq)))
     elif not is_admin and not hub_id and not logistics_partner_id:
         # Others might need separate logic, but for now 403
         raise HTTPException(status_code=403, detail="Not authorized")
@@ -3078,6 +3079,7 @@ class HubCreate(BaseModel):
     operating_hours: Optional[str] = None
     emergency_phone: Optional[str] = None
     is_showroom: bool = False
+    is_primary: bool = False
 
 class HubUpdate(BaseModel):
     name: Optional[str] = None
@@ -3118,6 +3120,7 @@ class HubResponse(BaseModel):
     operating_hours: Optional[str] = None
     emergency_phone: Optional[str] = None
     is_showroom: bool = False
+    is_primary: bool = False
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     stock_count: Optional[int] = None
@@ -3342,6 +3345,7 @@ async def get_dealer_hubs(
             "user_id": hub.user_id,
             "email": hub.user.email if hub.user else None,
             "is_showroom": hub.is_showroom,
+            "is_primary": bool(getattr(hub, "is_primary", False)),
             "stock_count": stock_map.get(hub.id, 0) if product_id else None
         }
         response.append(data)
@@ -3393,6 +3397,16 @@ async def create_dealer_hub(
         if not st_res.scalar_one_or_none():
             raise HTTPException(status_code=400, detail="Invalid state for selected country")
 
+    # Automatically mark first active dealer hub as default (is_primary=True)
+    existing_primary = await db.execute(
+        select(DeliveryHub.id).where(
+            DeliveryHub.dealer_id == dealer.id,
+            DeliveryHub.is_active == True,
+            DeliveryHub.is_primary == True,
+        )
+    )
+    should_be_primary = existing_primary.scalar_one_or_none() is None
+
     hub = DeliveryHub(
         dealer_id=dealer.id, name=payload.name, address=payload.address,
         city=payload.city, state=payload.state, pincode=payload.pincode,
@@ -3401,7 +3415,7 @@ async def create_dealer_hub(
         state_id=payload.state_id, country_id=payload.country_id,
         hub_type=payload.hub_type, capacity=payload.capacity,
         operating_hours=payload.operating_hours, emergency_phone=payload.emergency_phone,
-        is_showroom=payload.is_showroom
+        is_showroom=payload.is_showroom, is_primary=should_be_primary,
     )
     
     if payload.email and payload.password:
@@ -3547,6 +3561,44 @@ async def update_dealer_hub(
     }
 
 
+@router.post("/hubs/{hub_id}/set-default")
+async def set_dealer_default_hub(
+    hub_id: int,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Designate a dealer-owned active hub as the single default auction warehouse."""
+    dealer = await get_current_dealer(current_user, db)
+    if not dealer:
+        raise HTTPException(status_code=404, detail="Dealer profile not found")
+
+    res = await db.execute(
+        select(DeliveryHub).where(
+            DeliveryHub.id == hub_id,
+            DeliveryHub.dealer_id == dealer.id,
+            DeliveryHub.is_active == True,
+        )
+    )
+    hub = res.scalar_one_or_none()
+    if not hub:
+        raise HTTPException(status_code=404, detail="Dealer hub not found or inactive")
+
+    from sqlalchemy import update as sql_update
+    await db.execute(
+        sql_update(DeliveryHub)
+        .where(
+            DeliveryHub.dealer_id == dealer.id,
+            DeliveryHub.id != hub_id,
+            DeliveryHub.is_primary == True,
+        )
+        .values(is_primary=False)
+    )
+    hub.is_primary = True
+    await db.commit()
+    await db.refresh(hub)
+    return {"id": hub.id, "name": hub.name, "is_primary": hub.is_primary, "message": "Default auction warehouse updated"}
+
+
 @router.delete("/hubs/{hub_id}", status_code=204)
 async def delete_dealer_hub(
     hub_id: int,
@@ -3612,6 +3664,15 @@ async def get_hub_items(
         .order_by(OrderItem.id.desc())
     )
     items = items_result.scalars().all()
+
+    # Batch-load shipments for orders in this hub so Type A auction orders expose shipment_status & receipt_confirmed_at
+    from models.shipment import Shipment
+    order_ids = list({item.order_id for item in items if item.order_id})
+    shipments_by_order = {}
+    if order_ids:
+        ship_res = await db.execute(select(Shipment).where(Shipment.order_id.in_(order_ids)))
+        for ship in ship_res.scalars().all():
+            shipments_by_order[ship.order_id] = ship
     
     # Fetch returns assigned to this hub or dealer
     returns_result = await db.execute(
@@ -3640,12 +3701,19 @@ async def get_hub_items(
     for item in items:
         order = item.order
         rider = item.rider
+        shipment = shipments_by_order.get(order.id) if order else None
         response.append({
             "id": f"item_{item.id}", # Prefix to distinguish from returns
             "raw_id": item.id,
             "type": "order",
             "order_id": order.id if order else None,
             "order_number": (order.order_number or f"ORD-{order.id}") if order else None,
+            "is_auction_order": bool(getattr(order, "is_auction_order", False)) if order else False,
+            "buyer_dealer_id": str(order.buyer_dealer_id) if (order and getattr(order, "buyer_dealer_id", None)) else None,
+            "shipment_id": str(shipment.id) if shipment else None,
+            "shipment_status": shipment.shipment_status if shipment else None,
+            "dispatched_at": shipment.dispatched_at.isoformat() if (shipment and shipment.dispatched_at) else None,
+            "receipt_confirmed_at": shipment.receipt_confirmed_at.isoformat() if (shipment and shipment.receipt_confirmed_at) else None,
             "product_name": item.product.name if item.product else "Unknown",
             "product_image": item.product.images[0] if item.product and item.product.images else None,
             "quantity": item.quantity,

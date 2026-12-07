@@ -40,6 +40,32 @@ SHIPMENT_TO_ORDER_STATUS: Dict[str, tuple] = {
     ShipmentStatus.CANCELLED.value: (OrderStatus.CANCELLED, "cancelled"),
 }
 
+# Strict forward-only progression rank for normal fulfillment -> delivery flow
+SHIPMENT_STATUS_RANK: Dict[str, int] = {
+    ShipmentStatus.PENDING_FULFILLMENT.value: 0,
+    ShipmentStatus.PROCESSING.value: 1,
+    ShipmentStatus.PACKED.value: 2,
+    ShipmentStatus.READY_FOR_DISPATCH.value: 3,
+    ShipmentStatus.SHIPMENT_CREATED.value: 3,
+    ShipmentStatus.PICKUP_SCHEDULED.value: 3,
+    ShipmentStatus.PICKED_UP.value: 4,
+    ShipmentStatus.IN_TRANSIT.value: 5,
+    ShipmentStatus.OUT_FOR_DELIVERY.value: 6,
+    ShipmentStatus.DELIVERED.value: 7,
+}
+
+TERMINAL_SHIPMENT_STATUSES = {
+    ShipmentStatus.DELIVERED.value,
+    ShipmentStatus.RETURNED.value,
+    ShipmentStatus.CANCELLED.value,
+}
+
+DISPATCH_SHIPMENT_STATUSES = {
+    ShipmentStatus.PICKED_UP.value,
+    ShipmentStatus.IN_TRANSIT.value,
+    ShipmentStatus.OUT_FOR_DELIVERY.value,
+}
+
 
 class ShipmentService:
     @classmethod
@@ -140,6 +166,7 @@ class ShipmentService:
         dimensions: Optional[str] = None,
         package_notes: Optional[str] = None,
         estimated_delivery: Optional[datetime] = None,
+        dispatched_at: Optional[datetime] = None,
         event_location: Optional[str] = None,
         remarks: Optional[str] = None,
         event_source: str = "MANUAL",
@@ -165,17 +192,20 @@ class ShipmentService:
 
         if delivery_method:
             dm = delivery_method.strip().upper()
-            if dm not in ("COURIER", "PARTNER_SELF_DELIVERY"):
+            if dm not in ("COURIER", "PARTNER_SELF_DELIVERY", "DEALER_SELF_DELIVERY"):
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unsupported delivery_method: {dm}")
             if dm == "PARTNER_SELF_DELIVERY" and shipment.seller_type != "PARTNER":
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only partner Type A shipments support PARTNER_SELF_DELIVERY")
+            if dm == "DEALER_SELF_DELIVERY" and shipment.seller_type != "DEALER":
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only dealer Type B shipments support DEALER_SELF_DELIVERY")
             shipment.delivery_method = dm
 
-        is_self_delivery = (shipment.delivery_method == "PARTNER_SELF_DELIVERY")
+        is_self_delivery = shipment.delivery_method in ("PARTNER_SELF_DELIVERY", "DEALER_SELF_DELIVERY")
 
         if is_self_delivery:
-            shipment.courier_provider = "PARTNER_SELF_DELIVERY"
-            shipment.courier_name = (courier_name or shipment.courier_name or "Partner Self-Delivery").strip()
+            default_self_label = "Partner Self-Delivery" if shipment.seller_type == "PARTNER" else "Dealer Self-Delivery"
+            shipment.courier_provider = shipment.delivery_method
+            shipment.courier_name = (courier_name or shipment.courier_name or default_self_label).strip()
             if awb_number is not None:
                 shipment.awb_number = awb_number.strip() or None
             if tracking_url is not None:
@@ -212,23 +242,44 @@ class ShipmentService:
             shipment.estimated_delivery = estimated_delivery
 
         now_utc = datetime.now(timezone.utc)
-        target_status = shipment_status.upper() if shipment_status else shipment.shipment_status
+        current_status = (shipment.shipment_status or ShipmentStatus.PENDING_FULFILLMENT.value).upper()
+        requested_status = shipment_status.upper() if shipment_status else None
+        target_status = requested_status or current_status
 
         if target_status not in [s.value for s in ShipmentStatus]:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid shipment status: {target_status}")
 
+        status_changed = target_status != current_status
+        if requested_status is not None:
+            if status_changed:
+                if current_status in TERMINAL_SHIPMENT_STATUSES:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Cannot transition shipment from terminal status {current_status} to {target_status}",
+                    )
+                current_rank = SHIPMENT_STATUS_RANK.get(current_status)
+                target_rank = SHIPMENT_STATUS_RANK.get(target_status)
+                if current_rank is not None and target_rank is not None and target_rank < current_rank:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Invalid backward shipment status transition: {current_status} -> {target_status}",
+                    )
+            elif target_status in DISPATCH_SHIPMENT_STATUSES or target_status in TERMINAL_SHIPMENT_STATUSES:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Shipment is already in {current_status} status",
+                )
+
         # Require courier/AWB when dispatching ONLY for COURIER delivery
-        if target_status in (
-            ShipmentStatus.PICKED_UP.value,
-            ShipmentStatus.IN_TRANSIT.value,
-            ShipmentStatus.OUT_FOR_DELIVERY.value,
-        ):
+        if target_status in DISPATCH_SHIPMENT_STATUSES:
             if not is_self_delivery and (not shipment.courier_name or not shipment.awb_number):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Courier name and AWB/tracking number are required before dispatch",
                 )
-            if not shipment.dispatched_at:
+            if dispatched_at is not None:
+                shipment.dispatched_at = dispatched_at
+            elif not shipment.dispatched_at:
                 shipment.dispatched_at = now_utc
             if not shipment.dispatched_by:
                 shipment.dispatched_by = getattr(current_user, "id", None)
@@ -238,17 +289,18 @@ class ShipmentService:
 
         shipment.shipment_status = target_status
 
-        # Append immutable tracking event
-        db.add(
-            ShipmentTrackingEvent(
-                shipment_id=shipment.id,
-                status=target_status,
-                event_location=event_location,
-                remarks=remarks or f"Shipment updated to {target_status}",
-                event_source=event_source,
-                event_timestamp=now_utc,
+        # Append immutable tracking event only when status actually advances (avoid duplicate events on arrangement saves)
+        if status_changed:
+            db.add(
+                ShipmentTrackingEvent(
+                    shipment_id=shipment.id,
+                    status=target_status,
+                    event_location=event_location,
+                    remarks=remarks or f"Shipment updated to {target_status}",
+                    event_source=event_source,
+                    event_timestamp=now_utc,
+                )
             )
-        )
 
         # Synchronize Order & OrderItem
         if order:
@@ -361,6 +413,9 @@ class ShipmentService:
         current_user: Any,
         received_qty: Optional[int] = None,
         notes: Optional[str] = None,
+        rejected_qty: Optional[int] = None,
+        missing_qty: Optional[int] = None,
+        discrepancy_notes: Optional[str] = None,
     ) -> Shipment:
         """
         Idempotent Type A Goods Receipt Confirmation by the winning Dealer.
@@ -400,7 +455,10 @@ class ShipmentService:
         if shipment.receipt_confirmed_at is not None:
             return await cls.get_shipment_by_id(db, shipment.id)
 
-        if shipment.shipment_status == ShipmentStatus.PENDING_FULFILLMENT.value:
+        if shipment.shipment_status in (
+            ShipmentStatus.PENDING_FULFILLMENT.value,
+            ShipmentStatus.READY_FOR_DISPATCH.value,
+        ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Cannot confirm receipt before the partner dispatches the shipment",
@@ -460,11 +518,19 @@ class ShipmentService:
         )
 
         now_utc = datetime.now(timezone.utc)
+        ordered_qty = sum(i.quantity for i in order.items) if order.items else qty_to_credit
+        rej = max(0, rejected_qty or 0)
+        miss = max(0, missing_qty) if missing_qty is not None else max(0, ordered_qty - qty_to_credit - rej)
+
         shipment.shipment_status = ShipmentStatus.DELIVERED.value
         shipment.delivered_at = shipment.delivered_at or now_utc
         shipment.receipt_confirmed_at = now_utc
         shipment.receipt_confirmed_by = getattr(current_user, "id", None)
+        shipment.ordered_qty = ordered_qty
         shipment.received_qty = qty_to_credit
+        shipment.rejected_qty = rej
+        shipment.missing_qty = miss
+        shipment.discrepancy_notes = discrepancy_notes or (notes if qty_to_credit < ordered_qty else None)
 
         order.status = OrderStatus.COMPLETED
         order.delivered_at = order.delivered_at or now_utc
@@ -483,16 +549,80 @@ class ShipmentService:
             )
         )
 
-        # Mark Type A PartnerSettlement as ELIGIBLE ONLY after dealer receipt confirmation
-        from services.partner_settlement_service import PartnerSettlementService
-        await PartnerSettlementService.mark_eligible_on_receipt(
-            db=db,
-            order=order,
-            shipment=shipment,
-            accepted_qty=qty_to_credit,
-            current_user=current_user,
-        )
+        # Note: Type A settlement is NA per workbook (partner receives dealer order payment directly)
 
+        await db.commit()
+        return await cls.get_shipment_by_id(db, shipment.id)
+
+    @classmethod
+    async def record_delivery_exception(
+        cls,
+        db: AsyncSession,
+        shipment_id: Any,
+        current_user: Any,
+        exception_type: str,
+        responsible_party: str,
+        reason: str,
+        evidence: Optional[str] = None,
+        apply_forfeiture: bool = False,
+    ) -> Shipment:
+        """
+        Records a delivery exception/dispute on a shipment with responsible party and evidence.
+        Deposit forfeiture is applied ONLY when exception_type is BUYER_REJECTION or BUYER_NON_RECEIPT
+        and responsible_party is BUYER.
+        """
+        if not hasattr(current_user, "role") or current_user.role not in [UserRole.ADMIN, UserRole.SUPER_ADMIN]:
+            # Allow partner staff on their own shipment to record exception (without forcing forfeiture unless admin/verified)
+            if not getattr(current_user, "partner_id", None):
+                raise HTTPException(status_code=403, detail="Only admin or partner staff can record delivery exceptions")
+
+        allowed_types = {"BUYER_REJECTION", "BUYER_NON_RECEIPT", "COURIER_FAILURE", "PARTNER_DISPATCH_FAILURE", "DISPUTED"}
+        allowed_parties = {"BUYER", "COURIER", "PARTNER", "UNKNOWN"}
+        exc_type = (exception_type or "").upper()
+        party = (responsible_party or "").upper()
+        if exc_type not in allowed_types:
+            raise HTTPException(status_code=400, detail=f"Invalid exception_type. Must be one of {sorted(allowed_types)}")
+        if party not in allowed_parties:
+            raise HTTPException(status_code=400, detail=f"Invalid responsible_party. Must be one of {sorted(allowed_parties)}")
+
+        res = await db.execute(select(Shipment).where(Shipment.id == shipment_id).with_for_update())
+        shipment = res.scalar_one_or_none()
+        if not shipment:
+            raise HTTPException(status_code=404, detail="Shipment not found")
+
+        o_res = await db.execute(select(Order).where(Order.id == shipment.order_id))
+        order = o_res.scalar_one_or_none()
+        if not order or not order.is_auction_order:
+            raise HTTPException(status_code=400, detail="Delivery exception forfeiture applies only to auction orders")
+
+        if apply_forfeiture:
+            if exc_type not in ("BUYER_REJECTION", "BUYER_NON_RECEIPT") or party != "BUYER":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Deposit forfeiture is only permitted for BUYER_REJECTION or BUYER_NON_RECEIPT with responsible_party=BUYER",
+                )
+            if not shipment.forfeiture_applied:
+                from services.auction_service import AuctionService
+                await AuctionService.forfeit_deposit_on_delivery_failure(db, order.id, reason=reason)
+                shipment.forfeiture_applied = True
+
+        now_utc = datetime.now(timezone.utc)
+        shipment.exception_type = exc_type
+        shipment.responsible_party = party
+        shipment.exception_reason = reason
+        shipment.exception_evidence = evidence
+        shipment.exception_recorded_at = now_utc
+        shipment.exception_recorded_by = getattr(current_user, "id", None)
+
+        db.add(
+            ShipmentTrackingEvent(
+                shipment_id=shipment.id,
+                status=shipment.shipment_status,
+                remarks=f"Delivery exception ({exc_type}, party={party}): {reason}",
+                event_source="SYSTEM_EXCEPTION",
+                event_timestamp=now_utc,
+            )
+        )
         await db.commit()
         return await cls.get_shipment_by_id(db, shipment.id)
 
@@ -533,6 +663,15 @@ class ShipmentService:
 
         if shipment.receipt_confirmed_at is not None and shipment.shipment_status == ShipmentStatus.DELIVERED.value:
             return await cls.get_shipment_by_id(db, shipment.id)
+
+        if shipment.shipment_status in (
+            ShipmentStatus.PENDING_FULFILLMENT.value,
+            ShipmentStatus.READY_FOR_DISPATCH.value,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot confirm delivery before the seller dispatches the shipment",
+            )
 
         now_utc = datetime.now(timezone.utc)
         shipment.shipment_status = ShipmentStatus.DELIVERED.value

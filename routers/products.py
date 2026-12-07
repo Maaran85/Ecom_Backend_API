@@ -657,8 +657,12 @@ async def create_product(
             db_product.partner_id = None
         else:
             raise HTTPException(status_code=403, detail="You must have a dealer profile to create products.")
-    elif is_partner_user:
-        resolved_p_id = current_user.partner_id
+    elif is_partner_user or current_user.role in [UserRole.ADMIN, UserRole.ADMIN_USER]:
+        if current_user.role in [UserRole.ADMIN, UserRole.ADMIN_USER] and not current_user.partner_id:
+            from core.platform_resolver import resolve_admin_partner_id
+            resolved_p_id = await resolve_admin_partner_id(db, current_user)
+        else:
+            resolved_p_id = current_user.partner_id
         if not resolved_p_id:
             raise HTTPException(status_code=403, detail="Partner account has no associated partner profile.")
         # If product_in.partner_id is provided, ensure it matches authenticated partner's ID

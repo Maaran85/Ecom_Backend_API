@@ -78,6 +78,24 @@ async def get_or_create_canonical_mulikart_partner(db: AsyncSession) -> Partner:
         raise
 
 
+async def resolve_admin_partner_id(db: AsyncSession, user) -> int:
+    """
+    Resolves the Partner ID for an Admin (Partner) user or Partner staff user.
+    - If user.partner_id is already set, returns it.
+    - If user is ADMIN / ADMIN_USER without a partner_id, idempotently maps/provisions
+      the canonical MuliKart Platform Partner and persists user.partner_id.
+    - Never creates a separate Partner login or maps SUPER_ADMIN.
+    """
+    if getattr(user, "partner_id", None):
+        return user.partner_id
+    partner = await get_or_create_canonical_mulikart_partner(db)
+    user.partner_id = partner.id
+    await db.flush()
+    await db.commit()
+    await db.refresh(user)
+    return partner.id
+
+
 async def get_or_create_canonical_central_warehouse(db: AsyncSession) -> DeliveryHub:
     """
     Resolves the single canonical MuliKart Central Auction Warehouse.

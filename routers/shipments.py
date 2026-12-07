@@ -53,6 +53,16 @@ class ShipmentResponse(BaseModel):
     delivered_at: Optional[datetime] = None
     receipt_confirmed_at: Optional[datetime] = None
     received_qty: int = 0
+    ordered_qty: int = 0
+    rejected_qty: int = 0
+    missing_qty: int = 0
+    discrepancy_notes: Optional[str] = None
+    exception_type: Optional[str] = None
+    responsible_party: Optional[str] = None
+    exception_reason: Optional[str] = None
+    exception_evidence: Optional[str] = None
+    exception_recorded_at: Optional[datetime] = None
+    forfeiture_applied: bool = False
     tracking_events: List[TrackingEventDTO] = []
 
     class Config:
@@ -70,6 +80,7 @@ class FulfillmentUpdateRequest(BaseModel):
     dimensions: Optional[str] = None
     package_notes: Optional[str] = None
     estimated_delivery: Optional[datetime] = None
+    dispatched_at: Optional[datetime] = None
     event_location: Optional[str] = None
     remarks: Optional[str] = None
 
@@ -77,6 +88,17 @@ class FulfillmentUpdateRequest(BaseModel):
 class ConfirmReceiptRequest(BaseModel):
     received_qty: Optional[int] = None
     notes: Optional[str] = None
+    rejected_qty: Optional[int] = None
+    missing_qty: Optional[int] = None
+    discrepancy_notes: Optional[str] = None
+
+
+class DeliveryExceptionRequest(BaseModel):
+    exception_type: str
+    responsible_party: str
+    reason: str
+    evidence: Optional[str] = None
+    apply_forfeiture: bool = False
 
 
 @router.get("/order/{order_id}", response_model=ShipmentResponse)
@@ -138,6 +160,7 @@ async def update_shipment_fulfillment(
         dimensions=payload.dimensions,
         package_notes=payload.package_notes,
         estimated_delivery=payload.estimated_delivery,
+        dispatched_at=payload.dispatched_at,
         event_location=payload.event_location,
         remarks=payload.remarks,
     )
@@ -173,6 +196,28 @@ async def confirm_type_a_order_receipt(
         current_user=current_user,
         received_qty=payload.received_qty if payload else None,
         notes=payload.notes if payload else None,
+        rejected_qty=payload.rejected_qty if payload else None,
+        missing_qty=payload.missing_qty if payload else None,
+        discrepancy_notes=payload.discrepancy_notes if payload else None,
+    )
+
+
+@router.post("/{shipment_id}/delivery-exception", response_model=ShipmentResponse)
+async def record_shipment_delivery_exception(
+    shipment_id: UUID,
+    payload: DeliveryExceptionRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    return await ShipmentService.record_delivery_exception(
+        db=db,
+        shipment_id=shipment_id,
+        current_user=current_user,
+        exception_type=payload.exception_type,
+        responsible_party=payload.responsible_party,
+        reason=payload.reason,
+        evidence=payload.evidence,
+        apply_forfeiture=payload.apply_forfeiture,
     )
 
 

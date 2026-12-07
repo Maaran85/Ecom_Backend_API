@@ -51,34 +51,59 @@ async def require_partner_or_super_admin(current_user: User = Depends(get_curren
     return current_user
 
 
-def resolve_effective_partner_id(current_user: User, requested_partner_id: Optional[int] = None) -> Optional[int]:
+async def resolve_effective_partner_id_async(
+    db: AsyncSession,
+    current_user: User,
+    requested_partner_id: Optional[int] = None,
+) -> Optional[int]:
     """
     Resolves the effective partner_id:
-    - If user is partner staff (or has partner_id), returns current_user.partner_id (strict tenant boundary).
-    - If user is platform ADMIN or SUPER_ADMIN:
-      - If requested_partner_id is provided, scopes to that specific Partner (oversight).
-      - Otherwise, returns None (representing platform auction warehouses).
+    - SUPER_ADMIN: if requested_partner_id is provided, scopes to that Partner (oversight);
+      otherwise returns None (Platform Central Warehouse scope).
+    - ADMIN / ADMIN_USER (Partner): always resolves their own Partner identity via
+      resolve_admin_partner_id (never returning None / platform scope).
+    - Partner staff: returns current_user.partner_id (strict tenant boundary).
     """
-    # Guard against direct function calls in Python tests where Query(...) is passed as default
     from fastapi.params import Query as QueryType
     if isinstance(requested_partner_id, QueryType):
         requested_partner_id = requested_partner_id.default
 
-    is_admin = current_user.role in [UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.ADMIN_USER]
+    if current_user.role == UserRole.SUPER_ADMIN:
+        return requested_partner_id
 
-    if is_admin:
-        if requested_partner_id is not None:
-            return requested_partner_id
-        if current_user.partner_id:
-            return current_user.partner_id
-        return None
-    else:
-        if not current_user.partner_id:
+    if current_user.role in [UserRole.ADMIN, UserRole.ADMIN_USER]:
+        from core.platform_resolver import resolve_admin_partner_id
+        own_partner_id = await resolve_admin_partner_id(db, current_user)
+        if requested_partner_id is not None and requested_partner_id != own_partner_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="User is not associated with an active partner organization.",
+                detail="Admins cannot manage warehouses belonging to another partner organization.",
             )
+        return own_partner_id
+
+    if not current_user.partner_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User is not associated with an active partner organization.",
+        )
+    if requested_partner_id is not None and requested_partner_id != current_user.partner_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Partners cannot manage warehouses belonging to another partner organization.",
+        )
+    return current_user.partner_id
+
+
+def resolve_effective_partner_id(current_user: User, requested_partner_id: Optional[int] = None) -> Optional[int]:
+    """Synchronous helper kept for backwards compatibility."""
+    from fastapi.params import Query as QueryType
+    if isinstance(requested_partner_id, QueryType):
+        requested_partner_id = requested_partner_id.default
+    if current_user.role == UserRole.SUPER_ADMIN:
+        return requested_partner_id
+    if current_user.partner_id:
         return current_user.partner_id
+    return None
 
 
 @router.post("", response_model=PartnerWarehouseResponse, status_code=status.HTTP_201_CREATED)
@@ -96,7 +121,7 @@ async def create_partner_warehouse(
     - Automatically sets is_primary = True if this is the Partner's first active warehouse.
     - Transactionally safe.
     """
-    effective_partner_id = resolve_effective_partner_id(current_user, partner_id)
+    effective_partner_id = await resolve_effective_partner_id_async(db, current_user, partner_id)
 
     # 1. Verify Partner organization exists and is active (if partner-scoped)
     if effective_partner_id is not None:
@@ -188,7 +213,7 @@ async def list_partner_warehouses(
     Lists all warehouses belonging strictly to the authenticated Partner Organization or Platform.
     Does not include Dealer-affiliated hubs.
     """
-    effective_partner_id = resolve_effective_partner_id(current_user, partner_id)
+    effective_partner_id = await resolve_effective_partner_id_async(db, current_user, partner_id)
 
     partner_filter = (
         DeliveryHub.partner_id == effective_partner_id
@@ -240,7 +265,7 @@ async def get_partner_warehouse_detail(
     Returns full details for a specific warehouse owned by the authenticated Partner or Platform.
     Prevents cross-tenant access.
     """
-    effective_partner_id = resolve_effective_partner_id(current_user, partner_id)
+    effective_partner_id = await resolve_effective_partner_id_async(db, current_user, partner_id)
 
     partner_filter = (
         DeliveryHub.partner_id == effective_partner_id
@@ -288,7 +313,7 @@ async def update_partner_warehouse(
     Updates warehouse metadata (facility name, address, contact, operating hours).
     Strictly forbids altering partner_id, dealer_id, or is_primary.
     """
-    effective_partner_id = resolve_effective_partner_id(current_user, partner_id)
+    effective_partner_id = await resolve_effective_partner_id_async(db, current_user, partner_id)
 
     partner_filter = (
         DeliveryHub.partner_id == effective_partner_id
@@ -352,7 +377,7 @@ async def set_primary_partner_warehouse(
     - Must be active.
     - Atomically demotes existing primary and sets new primary within a single transaction.
     """
-    effective_partner_id = resolve_effective_partner_id(current_user, partner_id)
+    effective_partner_id = await resolve_effective_partner_id_async(db, current_user, partner_id)
 
     partner_filter = (
         DeliveryHub.partner_id == effective_partner_id
@@ -432,7 +457,7 @@ async def soft_delete_partner_warehouse(
       - If other active warehouses exist, requires or atomically selects a replacement primary.
       - If it is the sole active warehouse, resets is_primary = False.
     """
-    effective_partner_id = resolve_effective_partner_id(current_user, partner_id)
+    effective_partner_id = await resolve_effective_partner_id_async(db, current_user, partner_id)
 
     partner_filter = (
         DeliveryHub.partner_id == effective_partner_id

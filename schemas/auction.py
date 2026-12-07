@@ -181,6 +181,11 @@ class AuctionListItemResponse(BaseModel):
     available_actions: List[str] = []
     my_registration_status: Optional[str] = None
     my_deposit_status: Optional[str] = None
+    my_winning_qty: Optional[int] = None
+    my_winning_bid_amount: Optional[float] = None
+    my_winner_payment_status: Optional[str] = None
+    my_winner_id: Optional[UUID] = None
+    my_order_id: Optional[int] = None
     created_at: datetime
 
 
@@ -372,6 +377,12 @@ class MyBidAllocationResponse(BaseModel):
     deposit_refund_status: Optional[str] = None
     winner_payment_status: Optional[str] = None
     order_id: Optional[int] = None
+    winning_bid_price: Optional[float] = None
+    deposit_paid: Optional[float] = None
+    deposit_status: Optional[str] = None
+    order_number: Optional[str] = None
+    invoice_number: Optional[str] = None
+    outcome_status: Optional[str] = None
 
 
 class PublicAuctionLiveStateResponse(BaseModel):

@@ -112,9 +112,6 @@ async def cancel_order(
                 remarks=f"Order cancelled: {cancel_data.reason}",
                 event_source="SYSTEM",
             ))
-        from services.partner_settlement_service import PartnerSettlementService
-        await PartnerSettlementService.cancel_settlement_for_order(db, order.id)
-
     for item in order.items:
         target_hub_id = restore_hub_override or item.hub_id
         if target_hub_id:

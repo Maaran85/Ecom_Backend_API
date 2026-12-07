@@ -49,7 +49,9 @@ class DepositPaymentStatus(str, enum.Enum):
     FREE = "FREE"
     PENDING = "PENDING"
     PAID = "PAID"
+    REFUND_PENDING = "REFUND_PENDING"
     REFUNDED = "REFUNDED"
+    REFUND_FAILED = "REFUND_FAILED"
     FORFEITED = "FORFEITED"
 
 
@@ -119,6 +121,7 @@ class Auction(Base):
     
     # Lifecycle
     status = Column(SQLEnum(AuctionStatus, name="unified_auction_status"), nullable=False, default=AuctionStatus.SCHEDULED, index=True)
+    closed_at = Column(DateTime(timezone=True), nullable=True)
     
     # Timestamps
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)

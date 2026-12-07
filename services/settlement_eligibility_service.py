@@ -111,6 +111,7 @@ async def get_eligible_order_items(
         .outerjoin(DeliveryHub, DeliveryHub.id == OrderItem.hub_id)
         .join(Dealer, or_(Dealer.id == Product.dealer_id, Dealer.id == DeliveryHub.dealer_id))
         .where(
+            or_(Order.is_auction_order == False, Order.is_auction_order.is_(None)),
             Order.buyer_dealer_id.is_(None),
             Order.status.in_([OrderStatus.DELIVERED, OrderStatus.COMPLETED]),
             Order.delivered_at.isnot(None),

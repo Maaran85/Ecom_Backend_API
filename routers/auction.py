@@ -1,4 +1,5 @@
 from uuid import UUID
+from datetime import date
 from typing import List, Optional, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
@@ -58,6 +59,10 @@ async def list_auctions(
     status: Optional[AuctionStatus] = Query(None, description="Filter by status (SCHEDULED, PUBLISHED, ACTIVE, CLOSED, CANCELLED)"),
     auction_type: Optional[AuctionType] = Query(None, description="Filter by auction type"),
     product_id: Optional[UUID] = Query(None, description="Filter by product ID"),
+    phase: Optional[str] = Query(None, description="Filter by phase: ALL, UPCOMING, ONGOING, CONCLUDED, WON"),
+    start_date: Optional[date] = Query(None, description="Filter auctions whose scheduled_start_time >= start_date (UTC)"),
+    end_date: Optional[date] = Query(None, description="Filter auctions whose scheduled_start_time <= end_date (UTC)"),
+    search: Optional[str] = Query(None, description="Search by auction title, auction ID, or product name"),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
@@ -75,6 +80,10 @@ async def list_auctions(
         status_filter=status,
         auction_type_filter=auction_type,
         product_id_filter=product_id,
+        phase_filter=phase,
+        start_date=start_date,
+        end_date=end_date,
+        search=search,
         skip=skip,
         limit=limit,
     )
@@ -85,6 +94,10 @@ async def list_my_auctions(
     status: Optional[AuctionStatus] = Query(None, description="Filter by status"),
     auction_type: Optional[AuctionType] = Query(None, description="Filter by auction type"),
     product_id: Optional[UUID] = Query(None, description="Filter by product ID"),
+    phase: Optional[str] = Query(None, description="Filter by phase: ALL, UPCOMING, ONGOING, CONCLUDED, WON"),
+    start_date: Optional[date] = Query(None, description="Filter auctions whose scheduled_start_time >= start_date (UTC)"),
+    end_date: Optional[date] = Query(None, description="Filter auctions whose scheduled_start_time <= end_date (UTC)"),
+    search: Optional[str] = Query(None, description="Search by auction title, auction ID, or product name"),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
@@ -101,6 +114,10 @@ async def list_my_auctions(
         status_filter=status,
         auction_type_filter=auction_type,
         product_id_filter=product_id,
+        phase_filter=phase,
+        start_date=start_date,
+        end_date=end_date,
+        search=search,
         skip=skip,
         limit=limit,
     )
@@ -607,20 +624,35 @@ async def verify_winner_balance_payment_endpoint(
     }
 
 
-def _serialize_type_a_order(order: Any) -> dict:
+def _serialize_type_a_order(order: Any, auction_obj: Any = None) -> dict:
     item = order.items[0] if order.items else None
     shipment = order.shipments[0] if getattr(order, "shipments", None) else None
     invoice = order.invoices[0] if getattr(order, "invoices", None) else None
-    ps = getattr(order, "partner_settlement", None)
+    cust = getattr(order, "customer", None)
+    addr = getattr(order, "shipping_address", None)
+    addr_str = None
+    if addr:
+        addr_str = ", ".join(filter(None, [
+            getattr(addr, "address_line1", None),
+            getattr(addr, "address_line2", None),
+            getattr(addr, "city", None),
+            getattr(addr, "state", None),
+            getattr(addr, "pincode", None),
+        ]))
     return {
         "id": order.id,
         "order_number": order.order_number,
         "auction_id": str(order.auction_id) if order.auction_id else None,
+        "auction_title": auction_obj.title if auction_obj else None,
+        "auction_type": (auction_obj.auction_type.value if hasattr(auction_obj.auction_type, "value") else str(auction_obj.auction_type)) if auction_obj else ("PARTNER_TO_DEALER" if order.buyer_dealer_id else "DEALER_TO_CUSTOMER"),
         "auction_winner_id": str(order.auction_winner_id) if order.auction_winner_id else None,
         "partner_id": order.partner_id,
         "partner_name": order.partner.partner_name if getattr(order, "partner", None) else None,
         "buyer_dealer_id": str(order.buyer_dealer_id) if order.buyer_dealer_id else None,
         "dealer_name": order.buyer_dealer.business_name if getattr(order, "buyer_dealer", None) else None,
+        "customer_id": order.customer_id,
+        "customer_name": getattr(cust, "full_name", None) or getattr(cust, "email", None) if cust else None,
+        "shipping_address": addr_str,
         "delivery_hub_id": order.delivery_hub_id,
         "delivery_hub_name": order.delivery_hub.name if getattr(order, "delivery_hub", None) else None,
         "product_id": str(item.product_id) if item else None,
@@ -668,18 +700,6 @@ def _serialize_type_a_order(order: Any) -> dict:
                 for ev in (shipment.tracking_events or [])
             ],
         } if shipment else None,
-        "partner_settlement": {
-            "id": str(ps.id),
-            "settlement_number": ps.settlement_number,
-            "eligibility_status": ps.eligibility_status,
-            "ordered_qty": ps.ordered_qty,
-            "accepted_qty": ps.accepted_qty,
-            "gross_order_amount": ps.gross_order_amount,
-            "total_deductions": ps.total_deductions,
-            "net_settlement_amount": ps.net_settlement_amount,
-            "payment_reference": ps.payment_reference,
-            "paid_at": ps.paid_at,
-        } if ps else None,
     }
 
 
@@ -706,7 +726,6 @@ async def list_partner_type_a_orders(
             selectinload(Order.items).joinedload(OrderItem.product),
             selectinload(Order.shipments).selectinload(Shipment.tracking_events),
             selectinload(Order.invoices),
-            selectinload(Order.partner_settlement),
             joinedload(Order.buyer_dealer),
             joinedload(Order.partner),
             joinedload(Order.delivery_hub),
@@ -720,7 +739,13 @@ async def list_partner_type_a_orders(
     res = await db.execute(q)
     orders = res.scalars().all()
     if status_filter:
-        orders = [o for o in orders if (o.status.value if hasattr(o.status, "value") else str(o.status)).lower() == status_filter.lower()]
+        sf = status_filter.strip().lower()
+        def _matches_status(o: Any) -> bool:
+            ord_st = (o.status.value if hasattr(o.status, "value") else str(o.status)).lower()
+            ship = o.shipments[0] if getattr(o, "shipments", None) else None
+            ship_st = (ship.shipment_status or "").lower() if ship else ""
+            return ord_st == sf or ship_st == sf
+        orders = [o for o in orders if _matches_status(o)]
     return [_serialize_type_a_order(o) for o in orders]
 
 
@@ -745,7 +770,6 @@ async def list_dealer_type_a_orders(
             selectinload(Order.items).joinedload(OrderItem.product),
             selectinload(Order.shipments).selectinload(Shipment.tracking_events),
             selectinload(Order.invoices),
-            selectinload(Order.partner_settlement),
             joinedload(Order.buyer_dealer),
             joinedload(Order.partner),
             joinedload(Order.delivery_hub),
@@ -755,6 +779,52 @@ async def list_dealer_type_a_orders(
     )
     res = await db.execute(q)
     orders = res.scalars().all()
+    if status_filter:
+        sf = status_filter.strip().lower()
+        def _matches_status(o: Any) -> bool:
+            ord_st = (o.status.value if hasattr(o.status, "value") else str(o.status)).lower()
+            ship = o.shipments[0] if getattr(o, "shipments", None) else None
+            ship_st = (ship.shipment_status or "").lower() if ship else ""
+            return ord_st == sf or ship_st == sf
+        orders = [o for o in orders if _matches_status(o)]
+    return [_serialize_type_a_order(o) for o in orders]
+
+
+@router.get("/orders/dealer-type-b")
+async def list_dealer_type_b_orders(
+    status_filter: Optional[str] = Query(None, alias="status"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload, joinedload
+    from models.cart import Order, OrderItem
+    from models.shipment import Shipment
+    from models.auction import Auction, AuctionType
+
+    dealer = await AuctionService.get_dealer_for_user(current_user, db)
+    if not dealer:
+        raise HTTPException(status_code=403, detail="Dealer profile not found")
+
+    q = (
+        select(Order)
+        .join(Auction, Auction.id == Order.auction_id)
+        .options(
+            selectinload(Order.items).joinedload(OrderItem.product),
+            selectinload(Order.shipments).selectinload(Shipment.tracking_events),
+            selectinload(Order.invoices),
+            joinedload(Order.customer),
+            joinedload(Order.shipping_address),
+        )
+        .where(
+            Order.is_auction_order == True,
+            Auction.auction_type == AuctionType.DEALER_TO_CUSTOMER,
+            Auction.dealer_id == dealer.id,
+        )
+        .order_by(Order.created_at.desc())
+    )
+    res = await db.execute(q)
+    orders = res.scalars().unique().all()
     if status_filter:
         orders = [o for o in orders if (o.status.value if hasattr(o.status, "value") else str(o.status)).lower() == status_filter.lower()]
     return [_serialize_type_a_order(o) for o in orders]
@@ -771,6 +841,7 @@ async def get_type_a_order_detail(
     from models.cart import Order, OrderItem
     from models.shipment import Shipment
     from models.user import UserRole
+    from models.auction import Auction
 
     q = (
         select(Order)
@@ -778,10 +849,11 @@ async def get_type_a_order_detail(
             selectinload(Order.items).joinedload(OrderItem.product),
             selectinload(Order.shipments).selectinload(Shipment.tracking_events),
             selectinload(Order.invoices),
-            selectinload(Order.partner_settlement),
             joinedload(Order.buyer_dealer),
             joinedload(Order.partner),
             joinedload(Order.delivery_hub),
+            joinedload(Order.customer),
+            joinedload(Order.shipping_address),
         )
         .where(Order.id == order_id)
     )
@@ -789,6 +861,11 @@ async def get_type_a_order_detail(
     order = res.scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+
+    auction_obj = None
+    if order.auction_id:
+        auc_res = await db.execute(select(Auction).where(Auction.id == order.auction_id))
+        auction_obj = auc_res.scalar_one_or_none()
 
     is_customer = getattr(current_user, "is_customer", False) or not hasattr(current_user, "role")
     authorized = False
@@ -802,8 +879,10 @@ async def get_type_a_order_detail(
         dealer = await AuctionService.get_dealer_for_user(current_user, db)
         if dealer and order.buyer_dealer_id == dealer.id:
             authorized = True
+        elif dealer and auction_obj and auction_obj.dealer_id == dealer.id:
+            authorized = True
     if not authorized:
         raise HTTPException(status_code=403, detail="Not authorized to view this order")
-    return _serialize_type_a_order(order)
+    return _serialize_type_a_order(order, auction_obj=auction_obj)
 
 

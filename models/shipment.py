@@ -7,6 +7,8 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     DateTime,
+    Text,
+    Boolean,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
@@ -65,6 +67,19 @@ class Shipment(Base):
     receipt_confirmed_at = Column(DateTime(timezone=True), nullable=True)
     receipt_confirmed_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     received_qty = Column(Integer, nullable=False, default=0)
+    ordered_qty = Column(Integer, nullable=False, default=0)
+    rejected_qty = Column(Integer, nullable=False, default=0)
+    missing_qty = Column(Integer, nullable=False, default=0)
+    discrepancy_notes = Column(Text, nullable=True)
+
+    # Delivery exception & responsible-party tracking (for Type A forfeiture policy)
+    exception_type = Column(String(40), nullable=True)
+    responsible_party = Column(String(30), nullable=True)
+    exception_reason = Column(Text, nullable=True)
+    exception_evidence = Column(Text, nullable=True)
+    exception_recorded_at = Column(DateTime(timezone=True), nullable=True)
+    exception_recorded_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    forfeiture_applied = Column(Boolean, nullable=False, default=False)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
