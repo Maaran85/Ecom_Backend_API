@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, ForeignKey, Boolean, DateTime
+from sqlalchemy import Column, Integer, String, Float, ForeignKey, Boolean, DateTime, JSON
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from sqlalchemy.dialects.postgresql import UUID
@@ -27,6 +27,7 @@ class OrderInvoice(Base):
     pdf_url = Column(String, nullable=True)
     
     is_reverse_charge = Column(Boolean, default=False, nullable=False)
+    line_items_snapshot = Column(JSON, nullable=True)
     
     # Relationships
     order = relationship("Order", backref="invoices")

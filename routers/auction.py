@@ -581,6 +581,11 @@ async def initiate_winner_balance_payment_endpoint(
     return {
         "winner_id": str(winner.id),
         "auction_id": str(winner.auction_id),
+        "taxable_amount": float(winner.taxable_amount) if winner.taxable_amount is not None else None,
+        "gst_rate": float(winner.gst_rate) if winner.gst_rate is not None else None,
+        "gst_amount": float(winner.gst_amount) if winner.gst_amount is not None else None,
+        "total_payable": float(winner.total_payable),
+        "deposit_applied": float(winner.deposit_applied),
         "balance_payable": float(winner.balance_payable),
         "payment_status": winner.payment_status.value,
         "order_id": winner.order_id,
@@ -613,15 +618,133 @@ async def verify_winner_balance_payment_endpoint(
         signature=payload.signature,
         simulate_success=payload.simulate_success,
     )
+    ord_num = None
+    inv_num = None
+    if winner.order_id:
+        from sqlalchemy import select
+        from models.cart import Order as CartOrder
+        from models.invoice import OrderInvoice as InvModel
+        ord_obj = (await db.execute(select(CartOrder).where(CartOrder.id == winner.order_id))).scalar_one_or_none()
+        if ord_obj:
+            ord_num = ord_obj.order_number
+            inv_num = ord_obj.tax_invoice_no
+        if not inv_num:
+            inv_num = (await db.execute(select(InvModel.invoice_number).where(InvModel.order_id == winner.order_id))).scalar_one_or_none()
     return {
         "message": "Balance payment verified and order created successfully",
         "winner_id": str(winner.id),
         "order_id": winner.order_id,
+        "order_number": ord_num,
+        "invoice_number": inv_num,
+        "taxable_amount": float(winner.taxable_amount) if winner.taxable_amount is not None else None,
+        "gst_rate": float(winner.gst_rate) if winner.gst_rate is not None else None,
+        "gst_amount": float(winner.gst_amount) if winner.gst_amount is not None else None,
+        "total_payable": float(winner.total_payable),
+        "deposit_applied": float(winner.deposit_applied),
+        "balance_payable": float(winner.balance_payable),
+        "balance_paid": float(winner.balance_paid),
         "payment_status": winner.payment_status.value,
         "payment_id": payment.id,
         "transaction_id": payment.transaction_id,
         "verification_status": payment.verification_status,
     }
+
+
+async def _load_authorized_forfeiture_receipt(
+    db: AsyncSession,
+    winner_id: UUID,
+    current_user: Any,
+):
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+    from models.auction import AuctionWinner, WinnerPaymentStatus
+    from models.user import UserRole
+
+    w_res = await db.execute(
+        select(AuctionWinner)
+        .options(selectinload(AuctionWinner.auction), selectinload(AuctionWinner.registration))
+        .where(AuctionWinner.id == winner_id)
+    )
+    winner = w_res.scalar_one_or_none()
+    if not winner:
+        raise HTTPException(status_code=404, detail="Auction winner record not found")
+
+    # Allow owning winner, Admin/Super Admin, or owning Type B Dealer
+    user_role = getattr(current_user, "role", None)
+    is_admin = user_role in (UserRole.ADMIN, UserRole.SUPER_ADMIN)
+    is_seller_dealer = False
+    if not is_admin and winner.auction and winner.auction.dealer_id and user_role == UserRole.DEALER:
+        dealer_obj = await AuctionService.get_dealer_for_user(current_user, db)
+        if dealer_obj and dealer_obj.id == winner.auction.dealer_id:
+            is_seller_dealer = True
+    if not is_admin and not is_seller_dealer:
+        await AuctionService._authorize_winner_caller(db, winner, current_user)
+
+    if not winner.is_defaulted or not winner.deposit_forfeited or winner.payment_status != WinnerPaymentStatus.DEFAULTED:
+        raise HTTPException(
+            status_code=400,
+            detail="Deposit forfeiture receipt is only available after the winner is officially defaulted and the deposit is forfeited.",
+        )
+
+    receipt = await AuctionService.ensure_forfeiture_receipt(db, winner)
+    if not receipt:
+        raise HTTPException(
+            status_code=400,
+            detail="No forfeited deposit found for this winner.",
+        )
+    await db.commit()
+    await db.refresh(receipt)
+    return receipt
+
+
+@router.get("/winners/{winner_id}/forfeiture-receipt")
+async def get_winner_forfeiture_receipt_endpoint(
+    winner_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    receipt = await _load_authorized_forfeiture_receipt(db, winner_id, current_user)
+    return {
+        "id": str(receipt.id),
+        "receipt_number": receipt.receipt_number,
+        "winner_id": str(receipt.winner_id),
+        "auction_id": str(receipt.auction_id),
+        "auction_title": receipt.auction_title,
+        "winner_name": receipt.winner_name,
+        "winner_identifier": receipt.winner_identifier,
+        "deposit_payment_id": receipt.deposit_payment_id,
+        "deposit_transaction_id": receipt.deposit_transaction_id,
+        "deposit_payment_date": receipt.deposit_payment_date.isoformat() if receipt.deposit_payment_date else None,
+        "deposit_amount_received": float(receipt.deposit_amount_received),
+        "outstanding_balance_unpaid": float(receipt.outstanding_balance_unpaid),
+        "balance_payment_deadline": receipt.balance_payment_deadline.isoformat() if receipt.balance_payment_deadline else None,
+        "defaulted_at": receipt.defaulted_at.isoformat() if receipt.defaulted_at else None,
+        "forfeited_amount": float(receipt.forfeited_amount),
+        "forfeiture_status": receipt.forfeiture_status,
+        "created_at": receipt.created_at.isoformat() if receipt.created_at else None,
+    }
+
+
+@router.get("/winners/{winner_id}/forfeiture-receipt/pdf")
+async def download_winner_forfeiture_receipt_pdf_endpoint(
+    winner_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: Any = Depends(get_current_active_user),
+):
+    from fastapi.responses import Response
+    from services.invoice_pdf import generate_forfeiture_receipt_pdf
+
+    receipt = await _load_authorized_forfeiture_receipt(db, winner_id, current_user)
+    pdf_buffer = generate_forfeiture_receipt_pdf(receipt)
+    filename = f"Forfeiture_Receipt_{receipt.receipt_number}.pdf"
+    return Response(
+        content=pdf_buffer.getvalue(),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Access-Control-Expose-Headers": "Content-Disposition",
+        },
+    )
 
 
 def _serialize_type_a_order(order: Any, auction_obj: Any = None) -> dict:
@@ -752,6 +875,10 @@ async def list_partner_type_a_orders(
 @router.get("/orders/dealer-b2b")
 async def list_dealer_type_a_orders(
     status_filter: Optional[str] = Query(None, alias="status"),
+    search: Optional[str] = Query(None),
+    paginated: bool = Query(False),
+    page: int = Query(1, ge=1),
+    limit: int = Query(10, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
@@ -759,13 +886,15 @@ async def list_dealer_type_a_orders(
     from sqlalchemy.orm import selectinload, joinedload
     from models.cart import Order, OrderItem
     from models.shipment import Shipment
+    from models.auction import Auction, AuctionType
 
     dealer = await AuctionService.get_dealer_for_user(current_user, db)
     if not dealer:
         raise HTTPException(status_code=403, detail="Dealer profile not found")
 
     q = (
-        select(Order)
+        select(Order, Auction)
+        .join(Auction, Auction.id == Order.auction_id)
         .options(
             selectinload(Order.items).joinedload(OrderItem.product),
             selectinload(Order.shipments).selectinload(Shipment.tracking_events),
@@ -774,20 +903,97 @@ async def list_dealer_type_a_orders(
             joinedload(Order.partner),
             joinedload(Order.delivery_hub),
         )
-        .where(Order.is_auction_order == True, Order.buyer_dealer_id == dealer.id)
+        .where(
+            Order.is_auction_order == True,
+            Order.buyer_dealer_id == dealer.id,
+            Auction.auction_type == AuctionType.PARTNER_TO_DEALER,
+        )
         .order_by(Order.created_at.desc())
     )
     res = await db.execute(q)
-    orders = res.scalars().all()
-    if status_filter:
+    rows = res.unique().all()
+
+    def _is_dispatched(ship: Any) -> bool:
+        if not ship:
+            return False
+        st_u = (ship.shipment_status or "").upper()
+        return bool(ship.dispatched_at is not None or st_u in ("IN_TRANSIT", "DELIVERED", "RECEIPT_CONFIRMED"))
+
+    def _is_receipt_confirmed(o: Any, ship: Any) -> bool:
+        ord_st = (o.status.value if hasattr(o.status, "value") else str(o.status)).upper()
+        ship_st = (ship.shipment_status or "").upper() if ship else ""
+        return bool((ship and ship.receipt_confirmed_at is not None) or ship_st == "RECEIPT_CONFIRMED" or ord_st == "COMPLETED")
+
+    def _is_awaiting_receipt(o: Any, ship: Any) -> bool:
+        return _is_dispatched(ship) and not _is_receipt_confirmed(o, ship)
+
+    counts = {
+        "total": len(rows),
+        "awaiting_dispatch": sum(
+            1 for o, _a in rows
+            if not _is_dispatched(o.shipments[0] if getattr(o, "shipments", None) else None)
+            and not _is_receipt_confirmed(o, o.shipments[0] if getattr(o, "shipments", None) else None)
+        ),
+        "awaiting_receipt": sum(
+            1 for o, _a in rows
+            if _is_awaiting_receipt(o, o.shipments[0] if getattr(o, "shipments", None) else None)
+        ),
+        "receipt_confirmed": sum(
+            1 for o, _a in rows
+            if _is_receipt_confirmed(o, o.shipments[0] if getattr(o, "shipments", None) else None)
+        ),
+    }
+
+    if status_filter and status_filter.strip().lower() != "all":
         sf = status_filter.strip().lower()
         def _matches_status(o: Any) -> bool:
             ord_st = (o.status.value if hasattr(o.status, "value") else str(o.status)).lower()
             ship = o.shipments[0] if getattr(o, "shipments", None) else None
             ship_st = (ship.shipment_status or "").lower() if ship else ""
+            if sf == "awaiting_receipt":
+                return _is_awaiting_receipt(o, ship)
+            if sf == "awaiting_dispatch":
+                return not _is_dispatched(ship) and not _is_receipt_confirmed(o, ship)
+            if sf in ("receipt_confirmed", "processed"):
+                return _is_receipt_confirmed(o, ship)
             return ord_st == sf or ship_st == sf
-        orders = [o for o in orders if _matches_status(o)]
-    return [_serialize_type_a_order(o) for o in orders]
+        rows = [(o, a) for o, a in rows if _matches_status(o)]
+
+    if search and search.strip():
+        sq = search.strip().lower()
+        def _matches_search(o: Any, a: Any) -> bool:
+            item = o.items[0] if getattr(o, "items", None) else None
+            prod_name = (item.product.name or "") if (item and getattr(item, "product", None)) else ""
+            ship = o.shipments[0] if getattr(o, "shipments", None) else None
+            awb = (ship.awb_number or "") if ship else ""
+            courier = (ship.courier_name or "") if ship else ""
+            partner_name = (o.partner.partner_name or "") if getattr(o, "partner", None) else ""
+            return (
+                sq in (o.order_number or "").lower()
+                or sq in str(o.auction_id or "").lower()
+                or sq in (a.title or "").lower()
+                or sq in prod_name.lower()
+                or sq in partner_name.lower()
+                or sq in awb.lower()
+                or sq in courier.lower()
+            )
+        rows = [(o, a) for o, a in rows if _matches_search(o, a)]
+
+    serialized = [_serialize_type_a_order(o, a) for o, a in rows]
+    if not paginated:
+        return serialized
+
+    total = len(serialized)
+    total_pages = max(1, (total + limit - 1) // limit)
+    offset = (page - 1) * limit
+    return {
+        "items": serialized[offset : offset + limit],
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "total_pages": total_pages,
+        "counts": counts,
+    }
 
 
 @router.get("/orders/dealer-type-b")

@@ -199,6 +199,7 @@ class OrderItemDealer(BaseModel):
     id: int
     item_order_id: Optional[str] = None
     product_id: UUID
+    variant_id: Optional[UUID] = None
     product_name: str
     quantity: int
     price: float

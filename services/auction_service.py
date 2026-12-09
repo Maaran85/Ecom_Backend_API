@@ -25,6 +25,7 @@ from models.auction import (
     BidStatus,
     AuctionWinner,
     WinnerPaymentStatus,
+    AuctionForfeitureReceipt,
 )
 from models.user import User, UserRole
 from models.customer_user import CustomerUser
@@ -1037,6 +1038,11 @@ class AuctionService:
                 my_winning_qty=my_winners[a.id].allocated_qty if a.id in my_winners else None,
                 my_winning_bid_amount=float(my_winners[a.id].winning_bid_price) if a.id in my_winners else None,
                 my_winner_payment_status=my_winners[a.id].payment_status.value if a.id in my_winners else None,
+                my_balance_payable=float(my_winners[a.id].balance_payable) if a.id in my_winners else None,
+                my_balance_payment_deadline=my_winners[a.id].balance_payment_deadline if a.id in my_winners else None,
+                my_is_defaulted=bool(my_winners[a.id].is_defaulted) if a.id in my_winners else None,
+                my_total_payable=float(my_winners[a.id].total_payable) if a.id in my_winners else None,
+                my_deposit_applied=float(my_winners[a.id].deposit_applied) if a.id in my_winners else None,
                 my_winner_id=my_winners[a.id].id if a.id in my_winners else None,
                 my_order_id=my_winners[a.id].order_id if a.id in my_winners else None,
                 created_at=a.created_at,
@@ -1635,11 +1641,18 @@ class AuctionService:
                 continue
             if w.balance_payment_deadline and ensure_utc(w.balance_payment_deadline) >= now:
                 continue
+            has_paid_dep = bool(
+                w.auction
+                and w.auction.deposit_enabled
+                and w.registration
+                and w.registration.deposit_status == DepositPaymentStatus.PAID
+                and Decimal(str(w.registration.total_deposit_paid or 0)) > Decimal("0.00")
+            )
             w.is_defaulted = True
-            w.deposit_forfeited = True
+            w.deposit_forfeited = has_paid_dep
             w.payment_status = WinnerPaymentStatus.DEFAULTED
             w.defaulted_at = now
-            if w.registration:
+            if has_paid_dep and w.registration:
                 w.registration.deposit_status = DepositPaymentStatus.FORFEITED
             if w.auction:
                 db.add(
@@ -1655,6 +1668,12 @@ class AuctionService:
                         notes=f"Auto-forfeited expired balance deadline for winner #{w.id}",
                     )
                 )
+            if has_paid_dep:
+                try:
+                    async with db.begin_nested():
+                        await cls.ensure_forfeiture_receipt(db, w)
+                except Exception as fe:
+                    logger.warning(f"Could not generate forfeiture receipt during sweep for winner #{w.id}: {fe}")
             transition_count += 1
 
         # 3. T+1 Deposit Refund Sweep for non-participants & non-winners after auction closure
@@ -1778,7 +1797,10 @@ class AuctionService:
         # 1. Fetch all active bids, ordered by price desc, created_at asc
         bids_res = await db.execute(
             select(UnifiedAuctionBid)
-            .options(joinedload(UnifiedAuctionBid.registration))
+            .options(
+                joinedload(UnifiedAuctionBid.registration).joinedload(UnifiedAuctionRegistration.delivery_hub),
+                joinedload(UnifiedAuctionBid.registration).joinedload(UnifiedAuctionRegistration.delivery_address),
+            )
             .where(
                 UnifiedAuctionBid.auction_id == auction.id,
                 UnifiedAuctionBid.is_active == True,
@@ -1807,13 +1829,15 @@ class AuctionService:
                 )
                 existing_winner = w_res.scalar_one_or_none()
                 if not existing_winner:
-                    total_payable_dec = (Decimal(str(bid.bid_amount)) * Decimal(str(bid.allocated_qty))).quantize(
-                        Decimal("0.01"), rounding=ROUND_HALF_UP
-                    )
                     reg = bid.registration
-                    deposit_paid = Decimal(str(reg.total_deposit_paid or 0.00)) if reg else Decimal("0.00")
-                    deposit_applied = min(total_payable_dec, deposit_paid)
-                    balance_payable = max(Decimal("0.00"), total_payable_dec - deposit_applied)
+                    fin = await cls.calculate_winner_financials(
+                        db=db,
+                        auction=auction,
+                        winning_bid_price=bid.bid_amount,
+                        allocated_qty=bid.allocated_qty,
+                        reg=reg,
+                    )
+                    balance_payable = fin["balance_payable"]
 
                     winner = AuctionWinner(
                         auction_id=auction.id,
@@ -1824,8 +1848,15 @@ class AuctionService:
                         dealer_id=bid.dealer_id,
                         winning_bid_price=bid.bid_amount,
                         allocated_qty=bid.allocated_qty,
-                        total_payable=total_payable_dec,
-                        deposit_applied=deposit_applied,
+                        taxable_amount=fin["taxable_amount"],
+                        gst_rate=fin["gst_rate"],
+                        gst_amount=fin["gst_amount"],
+                        cgst_amount=fin["cgst_amount"],
+                        sgst_amount=fin["sgst_amount"],
+                        igst_amount=fin["igst_amount"],
+                        is_inter_state=fin["is_inter_state"],
+                        total_payable=fin["total_payable"],
+                        deposit_applied=fin["deposit_applied"],
                         balance_payable=balance_payable,
                         balance_paid=Decimal("0.00"),
                         balance_payment_deadline=deadline,
@@ -1990,7 +2021,7 @@ class AuctionService:
         """
         w_res = await db.execute(
             select(AuctionWinner)
-            .options(selectinload(AuctionWinner.auction))
+            .options(selectinload(AuctionWinner.auction), selectinload(AuctionWinner.registration))
             .where(AuctionWinner.id == winner_id)
             .with_for_update()
         )
@@ -2012,7 +2043,29 @@ class AuctionService:
         if winner.balance_payment_deadline and ensure_utc(winner.balance_payment_deadline) < now_utc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Balance payment deadline has expired")
 
-        outstanding = Decimal(str(winner.balance_payable or 0)) - Decimal(str(winner.balance_paid or 0))
+        # Ensure server-side GST breakdown is populated/synced on pending winner
+        if winner.taxable_amount is None:
+            fin = await cls.calculate_winner_financials(
+                db=db,
+                auction=winner.auction,
+                winning_bid_price=winner.winning_bid_price,
+                allocated_qty=winner.allocated_qty,
+                reg=winner.registration,
+            )
+            winner.taxable_amount = fin["taxable_amount"]
+            winner.gst_rate = fin["gst_rate"]
+            winner.gst_amount = fin["gst_amount"]
+            winner.cgst_amount = fin["cgst_amount"]
+            winner.sgst_amount = fin["sgst_amount"]
+            winner.igst_amount = fin["igst_amount"]
+            winner.is_inter_state = fin["is_inter_state"]
+            winner.total_payable = fin["total_payable"]
+            winner.deposit_applied = fin["deposit_applied"]
+            winner.balance_payable = fin["balance_payable"]
+
+        outstanding = (Decimal(str(winner.balance_payable or 0)) - Decimal(str(winner.balance_paid or 0))).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
         if outstanding <= Decimal("0.00"):
             winner.payment_status = WinnerPaymentStatus.PAID
             winner.balance_paid = winner.balance_payable
@@ -2021,7 +2074,7 @@ class AuctionService:
             await db.refresh(winner)
             return winner, None
 
-        # Check for existing pending payment intent
+        # Check for existing pending payment intent; only reuse if amount matches server-side outstanding
         existing_p = await db.execute(
             select(Payment)
             .where(
@@ -2032,8 +2085,12 @@ class AuctionService:
             .order_by(Payment.id.desc())
         )
         pending_pay = existing_p.scalar_one_or_none()
-        if pending_pay:
+        if pending_pay and Decimal(str(pending_pay.amount or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) == outstanding:
             return winner, pending_pay
+        if pending_pay:
+            pending_pay.status = PaymentStatus.FAILED
+            pending_pay.verification_status = "SUPERSEDED"
+            pending_pay.failure_reason = "Superseded by updated server-side balance amount"
 
         provider = get_payment_provider()
         receipt_id = f"rcpt_bal_{str(winner.id)[:8]}"
@@ -2226,31 +2283,38 @@ class AuctionService:
 
         stock_after = sum(inv.stock for inv in inventories)
 
-        # Calculate GST breakdown using TaxService
-        seller_state = await cls.resolve_auction_seller_state(db, auction)
-        buyer_state = None
-        if auction.auction_type == AuctionType.PARTNER_TO_DEALER and reg and reg.delivery_hub:
-            buyer_state = reg.delivery_hub.state
-            if not buyer_state and reg.delivery_hub.state_id:
-                buyer_state = await cls.resolve_state_name(db, reg.delivery_hub.state_id)
-        elif auction.auction_type == AuctionType.DEALER_TO_CUSTOMER and reg and reg.delivery_address:
-            if reg.delivery_address.state_rel:
-                buyer_state = reg.delivery_address.state_rel.name
-            elif reg.delivery_address.state_id:
-                buyer_state = await cls.resolve_state_name(db, reg.delivery_address.state_id)
-
-        from services.tax_service import TaxService
-        tax_info = await TaxService.calculate_item_tax(
+        # Use authoritative GST-exclusive auction financial breakdown (never back-calculate with is_inclusive=True)
+        fin = await cls.calculate_winner_financials(
             db=db,
-            base_price=float(winner.winning_bid_price),
-            qty=winner.allocated_qty,
-            product_id=auction.product_id,
-            buyer_state=buyer_state,
-            seller_state=seller_state,
-            is_inclusive=True,
-            product=auction.product,
-            strict_state_validation=False,
+            auction=auction,
+            winning_bid_price=winner.winning_bid_price,
+            allocated_qty=winner.allocated_qty,
+            reg=reg,
         )
+        if winner.taxable_amount is None:
+            winner.taxable_amount = fin["taxable_amount"]
+            winner.gst_rate = fin["gst_rate"]
+            winner.gst_amount = fin["gst_amount"]
+            winner.cgst_amount = fin["cgst_amount"]
+            winner.sgst_amount = fin["sgst_amount"]
+            winner.igst_amount = fin["igst_amount"]
+            winner.is_inter_state = fin["is_inter_state"]
+            winner.total_payable = fin["total_payable"]
+            winner.deposit_applied = fin["deposit_applied"]
+            winner.balance_payable = fin["balance_payable"]
+
+        buyer_state = fin["buyer_state"]
+        tax_info = {
+            "taxable_amount": float(winner.taxable_amount),
+            "total_tax": float(winner.gst_amount),
+            "cgst_rate": float(fin["cgst_rate"]),
+            "sgst_rate": float(fin["sgst_rate"]),
+            "igst_rate": float(fin["igst_rate"]),
+            "cgst_amount": float(winner.cgst_amount),
+            "sgst_amount": float(winner.sgst_amount),
+            "igst_amount": float(winner.igst_amount),
+            "is_inter_state": bool(winner.is_inter_state),
+        }
 
         if order_id is None:
             shipping_addr_id = (
@@ -2333,24 +2397,7 @@ class AuctionService:
         db.add(order_item)
         await db.flush()
 
-        # Generate and persist OrderInvoice
-        inv_num = await TaxService.generate_tax_invoice_number(db)
-        order.tax_invoice_no = inv_num
-        invoice = OrderInvoice(
-            order_id=formal_order_id,
-            dealer_id=auction.dealer_id if auction.auction_type == AuctionType.DEALER_TO_CUSTOMER else None,
-            partner_id=auction.partner_id if auction.auction_type == AuctionType.PARTNER_TO_DEALER else None,
-            invoice_number=inv_num,
-            taxable_amount=tax_info["taxable_amount"],
-            cgst_amount=tax_info["cgst_amount"],
-            sgst_amount=tax_info["sgst_amount"],
-            igst_amount=tax_info["igst_amount"],
-            total_tax=tax_info["total_tax"],
-            tax_amount=tax_info["total_tax"],
-            total_amount=float(winner.total_payable),
-            is_reverse_charge=False,
-        )
-        db.add(invoice)
+        # Invoice is NOT generated during payment/order creation; it is generated when seller marks order PACKED.
 
         # Record physical deduction at source hub in StockMovement
         db.add(
@@ -2396,8 +2443,8 @@ class AuctionService:
                 customer_id=winner.customer_id,
                 type=NotificationType.ORDER_CONFIRMED,
                 title=f"Order Confirmed: {order.order_number}",
-                message=f"Your auction payment is verified and order {order.order_number} (Invoice {inv_num}) is confirmed.",
-                data={"order_id": formal_order_id, "order_number": order.order_number, "invoice_number": inv_num},
+                message=f"Your auction payment is verified and order {order.order_number} is confirmed. GST invoice will be generated once packed.",
+                data={"order_id": formal_order_id, "order_number": order.order_number},
             )
             if auction.creator_id:
                 await AppNotificationService.create_notification(
@@ -2418,9 +2465,249 @@ class AuctionService:
         await db.commit()
         await db.refresh(winner)
         logger.info(
-            f"Winner #{winner.id} converted to order #{formal_order_id} with invoice {inv_num} & PENDING_FULFILLMENT shipment."
+            f"Winner #{winner.id} converted to order #{formal_order_id} with PENDING_FULFILLMENT shipment (invoice deferred until PACKED)."
         )
         return winner
+
+    @classmethod
+    async def build_auction_line_items_snapshot(
+        cls,
+        db: AsyncSession,
+        order: Order,
+        winner: Optional[AuctionWinner],
+        fin: Optional[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """
+        Builds immutable, transaction-specific product description snapshots for every
+        distinct OrderItem on an auction order. Never uses generic placeholders or invents
+        missing fields.
+        """
+        from models.product import Brand
+
+        items_res = await db.execute(
+            select(OrderItem)
+            .options(selectinload(OrderItem.product).selectinload(Product.brand))
+            .where(OrderItem.order_id == order.id)
+            .order_by(OrderItem.id.asc())
+        )
+        items = items_res.scalars().all()
+        snapshots: List[Dict[str, Any]] = []
+
+        for item in items:
+            prod = item.product
+            prod_name = prod.name if (prod and prod.name) else f"SKU {prod.sku}" if (prod and getattr(prod, "sku", None)) else f"Product #{item.product_id}"
+            sku = getattr(prod, "sku", None) if prod else None
+            brand_name = prod.brand.name if (prod and getattr(prod, "brand", None) and prod.brand.name) else None
+
+            attrs: Dict[str, Any] = {}
+            if prod and isinstance(getattr(prod, "attributes", None), dict):
+                attrs.update(prod.attributes)
+            if isinstance(getattr(item, "variant_attributes", None), dict):
+                attrs.update(item.variant_attributes)
+
+            attrs_lower = {str(k).strip().lower(): v for k, v in attrs.items()}
+
+            model_parts = []
+            for mk in ("model", "model_number", "variant", "edition", "series", "color", "colour"):
+                if attrs_lower.get(mk):
+                    model_parts.append(str(attrs_lower[mk]).strip())
+            if getattr(item, "size", None):
+                model_parts.append(f"Size {item.size}")
+            elif attrs_lower.get("size"):
+                model_parts.append(f"Size {attrs_lower['size']}")
+            model_or_variant = " / ".join(dict.fromkeys(p for p in model_parts if p)) or None
+
+            condition_or_grade = None
+            for ck in ("condition", "grade", "product_condition", "quality_grade"):
+                if attrs_lower.get(ck):
+                    condition_or_grade = str(attrs_lower[ck]).strip()
+                    break
+
+            unit_val = None
+            for uk in ("unit", "unit_of_measurement", "uom"):
+                if attrs_lower.get(uk):
+                    unit_val = str(attrs_lower[uk]).strip()
+                    break
+            if not unit_val and prod and getattr(prod, "unit", None):
+                unit_val = str(prod.unit).strip()
+
+            spec_keys_skip = {
+                "model", "model_number", "variant", "edition", "series", "color", "colour",
+                "size", "condition", "grade", "product_condition", "quality_grade",
+                "unit", "unit_of_measurement", "uom",
+            }
+            spec_items = []
+            for k, v in attrs.items():
+                if k.lower() in spec_keys_skip or v is None or str(v).strip() == "":
+                    continue
+                label = str(k).replace("_", " ").strip().title()
+                spec_items.append(f"{label}: {str(v).strip()}")
+                if len(spec_items) >= 6:
+                    break
+            specs_str = ", ".join(spec_items) if spec_items else None
+
+            hsn = getattr(item, "hsn_code", None) or (getattr(prod, "hsn_code", None) if prod else None)
+            qty = int(item.quantity or 0)
+            unit_price = float(item.price or 0.0)
+            taxable_line = round(unit_price * qty, 2)
+            cgst_r = float(getattr(item, "cgst_rate", 0.0) or 0.0)
+            sgst_r = float(getattr(item, "sgst_rate", 0.0) or 0.0)
+            igst_r = float(getattr(item, "igst_rate", 0.0) or 0.0)
+            is_inter = bool(getattr(order, "is_inter_state", False)) or (igst_r > 0 and (cgst_r + sgst_r) == 0)
+            gst_r = igst_r if is_inter else (cgst_r + sgst_r)
+            cgst_a = float(getattr(item, "cgst_amount", 0.0) or 0.0)
+            sgst_a = float(getattr(item, "sgst_amount", 0.0) or 0.0)
+            igst_a = float(getattr(item, "igst_amount", 0.0) or 0.0)
+            tax_a = float(getattr(item, "tax_amount", 0.0) or 0.0)
+            if len(items) == 1 and fin:
+                taxable_line = float(winner.taxable_amount) if (winner and winner.taxable_amount is not None) else float(fin["taxable_amount"])
+                gst_r = float(winner.gst_rate) if (winner and winner.gst_rate is not None) else float(fin["gst_rate"])
+                cgst_a = float(winner.cgst_amount) if (winner and winner.cgst_amount is not None) else float(fin["cgst_amount"])
+                sgst_a = float(winner.sgst_amount) if (winner and winner.sgst_amount is not None) else float(fin["sgst_amount"])
+                igst_a = float(winner.igst_amount) if (winner and winner.igst_amount is not None) else float(fin["igst_amount"])
+                tax_a = float(winner.gst_amount) if (winner and winner.gst_amount is not None) else float(fin["gst_amount"])
+            line_total = round(taxable_line + tax_a, 2)
+
+            meta_bits = []
+            if sku:
+                meta_bits.append(f"SKU: {sku}")
+            if model_or_variant:
+                meta_bits.append(f"Variant/Model: {model_or_variant}")
+            if condition_or_grade:
+                meta_bits.append(f"Condition: {condition_or_grade}")
+            if unit_val:
+                meta_bits.append(f"Unit: {unit_val}")
+
+            desc_lines = [f"{prod_name}" + (f" – {brand_name}" if brand_name else "")]
+            if meta_bits:
+                desc_lines.append(" | ".join(meta_bits))
+            if specs_str:
+                desc_lines.append(f"Specs: {specs_str}")
+            elif prod and getattr(prod, "description", None) and str(prod.description).strip():
+                short_desc = str(prod.description).strip()
+                if len(short_desc) > 120:
+                    short_desc = short_desc[:117] + "..."
+                desc_lines.append(short_desc)
+
+            snapshots.append({
+                "order_item_id": item.id,
+                "product_id": str(item.product_id),
+                "product_name": prod_name,
+                "sku": sku,
+                "brand_name": brand_name,
+                "model_or_variant": model_or_variant,
+                "specs": specs_str,
+                "condition_or_grade": condition_or_grade,
+                "unit": unit_val,
+                "hsn_code": hsn,
+                "description_text": "\n".join(desc_lines),
+                "quantity": qty,
+                "unit_price": unit_price,
+                "taxable_amount": taxable_line,
+                "gst_rate": gst_r,
+                "cgst_rate": cgst_r,
+                "sgst_rate": sgst_r,
+                "igst_rate": igst_r,
+                "cgst_amount": cgst_a,
+                "sgst_amount": sgst_a,
+                "igst_amount": igst_a,
+                "tax_amount": tax_a,
+                "line_total": line_total,
+                "is_inter_state": is_inter,
+            })
+
+        return snapshots
+
+    @classmethod
+    async def ensure_auction_order_invoice(
+        cls,
+        db: AsyncSession,
+        order: Order,
+    ) -> OrderInvoice:
+        """
+        Idempotently generates the GST OrderInvoice for an auction order when the seller
+        explicitly marks the order/shipment as PACKED. Never duplicates an existing invoice
+        and excludes marketplace/shipping fees.
+        """
+        existing_res = await db.execute(
+            select(OrderInvoice).where(OrderInvoice.order_id == order.id).order_by(OrderInvoice.id.asc())
+        )
+        existing_inv = existing_res.scalars().first()
+        if existing_inv:
+            if not order.tax_invoice_no:
+                order.tax_invoice_no = existing_inv.invoice_number
+            return existing_inv
+
+        winner = None
+        if getattr(order, "auction_winner_id", None):
+            w_res = await db.execute(
+                select(AuctionWinner)
+                .options(selectinload(AuctionWinner.auction), selectinload(AuctionWinner.registration))
+                .where(AuctionWinner.id == order.auction_winner_id)
+            )
+            winner = w_res.scalar_one_or_none()
+        if not winner:
+            w_res = await db.execute(
+                select(AuctionWinner)
+                .options(selectinload(AuctionWinner.auction), selectinload(AuctionWinner.registration))
+                .where(AuctionWinner.order_id == order.id)
+            )
+            winner = w_res.scalar_one_or_none()
+
+        auction = winner.auction if winner else None
+        if not auction and getattr(order, "auction_id", None):
+            auction = await db.get(Auction, order.auction_id)
+
+        fin = None
+        if winner and auction:
+            fin = await cls.calculate_winner_financials(
+                db=db,
+                auction=auction,
+                winning_bid_price=winner.winning_bid_price,
+                allocated_qty=winner.allocated_qty,
+                reg=winner.registration,
+            )
+            taxable_amt = float(winner.taxable_amount) if winner.taxable_amount is not None else float(fin["taxable_amount"])
+            cgst_amt = float(winner.cgst_amount) if winner.cgst_amount is not None else float(fin["cgst_amount"])
+            sgst_amt = float(winner.sgst_amount) if winner.sgst_amount is not None else float(fin["sgst_amount"])
+            igst_amt = float(winner.igst_amount) if winner.igst_amount is not None else float(fin["igst_amount"])
+            total_tax_amt = float(winner.gst_amount) if winner.gst_amount is not None else float(fin["gst_amount"])
+            total_amt = float(winner.total_payable) if winner.total_payable is not None else float(fin["total_payable"])
+            dealer_id_val = auction.dealer_id if auction.auction_type == AuctionType.DEALER_TO_CUSTOMER else None
+            partner_id_val = auction.partner_id if auction.auction_type == AuctionType.PARTNER_TO_DEALER else None
+        else:
+            taxable_amt = float(getattr(order, "subtotal", 0.0) or 0.0)
+            cgst_amt = float(getattr(order, "cgst_amount", 0.0) or 0.0)
+            sgst_amt = float(getattr(order, "sgst_amount", 0.0) or 0.0)
+            igst_amt = float(getattr(order, "igst_amount", 0.0) or 0.0)
+            total_tax_amt = float(getattr(order, "tax_amount", 0.0) or 0.0)
+            total_amt = taxable_amt
+            dealer_id_val = None
+            partner_id_val = getattr(order, "partner_id", None)
+
+        line_items_snapshot = await cls.build_auction_line_items_snapshot(db, order, winner, fin)
+
+        from services.tax_service import TaxService
+        inv_num = await TaxService.generate_tax_invoice_number(db)
+        order.tax_invoice_no = inv_num
+        invoice = OrderInvoice(
+            order_id=order.id,
+            dealer_id=dealer_id_val,
+            partner_id=partner_id_val,
+            invoice_number=inv_num,
+            taxable_amount=taxable_amt,
+            cgst_amount=cgst_amt,
+            sgst_amount=sgst_amt,
+            igst_amount=igst_amt,
+            total_tax=total_tax_amt,
+            tax_amount=total_tax_amt,
+            total_amount=total_amt,
+            is_reverse_charge=False,
+            line_items_snapshot=line_items_snapshot,
+        )
+        db.add(invoice)
+        await db.flush()
+        return invoice
 
     @classmethod
     async def handle_winner_default(
@@ -2460,12 +2747,19 @@ class AuctionService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Cannot mark winner as defaulted before the balance payment deadline expires",
             )
+        has_paid_dep = bool(
+            winner.auction
+            and winner.auction.deposit_enabled
+            and winner.registration
+            and winner.registration.deposit_status == DepositPaymentStatus.PAID
+            and Decimal(str(winner.registration.total_deposit_paid or 0)) > Decimal("0.00")
+        )
         winner.is_defaulted = True
-        winner.deposit_forfeited = True
+        winner.deposit_forfeited = has_paid_dep
         winner.payment_status = WinnerPaymentStatus.DEFAULTED
         winner.defaulted_at = now_utc
 
-        if winner.registration:
+        if has_paid_dep and winner.registration:
             winner.registration.deposit_status = DepositPaymentStatus.FORFEITED
 
         # Record stock release audit
@@ -2487,8 +2781,126 @@ class AuctionService:
 
         await db.commit()
         await db.refresh(winner)
+
+        if has_paid_dep:
+            try:
+                await cls.ensure_forfeiture_receipt(db, winner)
+                await db.commit()
+            except Exception as fe:
+                await db.rollback()
+                logger.warning(f"Forfeiture persisted for winner #{winner.id}, receipt generation deferred: {fe}")
+
         logger.info(f"Winner #{winner.id} marked DEFAULTED. {winner.allocated_qty} units released back to retail stock.")
         return winner
+
+    @classmethod
+    async def ensure_forfeiture_receipt(
+        cls,
+        db: AsyncSession,
+        winner: AuctionWinner,
+    ) -> Optional[AuctionForfeitureReceipt]:
+        """
+        Idempotently creates the Auction Deposit Forfeiture Receipt ONLY when:
+        - winner is officially DEFAULTED and deposit_forfeited is True
+        - winner has no converted paid order
+        - registration has deposit_status == FORFEITED and total_deposit_paid > 0
+        """
+        if (
+            not winner.is_defaulted
+            or not winner.deposit_forfeited
+            or winner.payment_status != WinnerPaymentStatus.DEFAULTED
+            or winner.order_id is not None
+        ):
+            return None
+
+        auction_obj = winner.auction or await db.get(Auction, winner.auction_id)
+        if auction_obj and not bool(auction_obj.deposit_enabled):
+            return None
+
+        reg = winner.registration
+        if not reg and winner.registration_id:
+            reg = await db.get(UnifiedAuctionRegistration, winner.registration_id)
+        if not reg or reg.deposit_status != DepositPaymentStatus.FORFEITED:
+            return None
+
+        deposit_paid = Decimal(str(reg.total_deposit_paid or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if deposit_paid <= Decimal("0.00"):
+            return None
+
+        existing_res = await db.execute(
+            select(AuctionForfeitureReceipt).where(AuctionForfeitureReceipt.winner_id == winner.id)
+        )
+        existing = existing_res.scalar_one_or_none()
+        if existing:
+            return existing
+
+        auction = winner.auction
+        if not auction and winner.auction_id:
+            auction = await db.get(Auction, winner.auction_id)
+
+        dep_payment = None
+        if reg.payment_id:
+            dep_payment = await db.get(Payment, reg.payment_id)
+
+        winner_name = None
+        winner_identifier = None
+        if winner.bidder_type == BidderType.DEALER and winner.dealer_id:
+            d_obj = await db.get(Dealer, winner.dealer_id)
+            if d_obj:
+                winner_name = d_obj.business_name
+                winner_identifier = d_obj.gst_number or None
+                if not winner_identifier and d_obj.user_id:
+                    u_obj = await db.get(User, d_obj.user_id)
+                    if u_obj:
+                        winner_identifier = u_obj.email
+        elif winner.customer_id:
+            c_obj = await db.get(CustomerUser, winner.customer_id)
+            if c_obj:
+                winner_name = c_obj.full_name
+                winner_identifier = c_obj.email or c_obj.phone
+
+        year = (winner.defaulted_at or datetime.now(timezone.utc)).year
+        prefix = f"FORF-{year}-"
+        max_res = await db.execute(
+            select(func.max(AuctionForfeitureReceipt.receipt_number)).where(
+                AuctionForfeitureReceipt.receipt_number.like(f"{prefix}%")
+            )
+        )
+        last_num = max_res.scalar_one_or_none()
+        next_seq = 1
+        if last_num and last_num.startswith(prefix):
+            try:
+                next_seq = int(last_num.replace(prefix, "")) + 1
+            except ValueError:
+                next_seq = 1
+        receipt_num = f"{prefix}{next_seq:06d}"
+
+        outstanding_unpaid = max(
+            Decimal("0.00"),
+            Decimal(str(winner.balance_payable or 0)) - Decimal(str(winner.balance_paid or 0)),
+        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+        receipt = AuctionForfeitureReceipt(
+            receipt_number=receipt_num,
+            winner_id=winner.id,
+            auction_id=winner.auction_id,
+            registration_id=reg.id,
+            deposit_payment_id=dep_payment.id if dep_payment else None,
+            deposit_transaction_id=dep_payment.transaction_id if dep_payment else None,
+            deposit_payment_date=(dep_payment.completed_at or dep_payment.created_at) if dep_payment else None,
+            deposit_amount_received=deposit_paid,
+            outstanding_balance_unpaid=outstanding_unpaid,
+            balance_payment_deadline=winner.balance_payment_deadline,
+            defaulted_at=winner.defaulted_at or datetime.now(timezone.utc),
+            forfeited_amount=deposit_paid,
+            forfeiture_status="FORFEITED",
+            winner_name=winner_name,
+            winner_identifier=winner_identifier,
+            auction_title=auction.title if auction else None,
+        )
+        db.add(receipt)
+        await db.flush()
+        return receipt
 
     @classmethod
     async def forfeit_deposit_on_delivery_failure(
@@ -2739,6 +3151,116 @@ class AuctionService:
                     return sname
 
         return "Karnataka"
+
+    @classmethod
+    async def calculate_winner_financials(
+        cls,
+        db: AsyncSession,
+        auction: Auction,
+        winning_bid_price: Any,
+        allocated_qty: int,
+        reg: Optional[UnifiedAuctionRegistration] = None,
+    ) -> Dict[str, Any]:
+        """
+        Authoritative single source of truth for auction winner GST, total payable,
+        deposit application, and remaining balance payable (Type A & Type B).
+
+        Formula:
+          taxable_amount = round(winning_bid_price * allocated_qty, 2)
+          gst_amount = round(taxable_amount * configured_gst_rate / 100, 2)
+          total_payable = taxable_amount + gst_amount
+          deposit_applied = min(total_payable, deposit_paid)
+          balance_payable = max(0.00, total_payable - deposit_applied)
+        """
+        unit_price = Decimal(str(winning_bid_price or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        qty_dec = Decimal(str(allocated_qty or 0))
+        taxable_amount = (unit_price * qty_dec).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+        seller_state = await cls.resolve_auction_seller_state(db, auction)
+        buyer_state = None
+        if reg is not None:
+            if auction.auction_type == AuctionType.PARTNER_TO_DEALER:
+                hub = await db.get(DeliveryHub, reg.delivery_hub_id) if reg.delivery_hub_id else None
+                if hub:
+                    buyer_state = hub.state
+                    if not buyer_state and hub.state_id:
+                        buyer_state = await cls.resolve_state_name(db, hub.state_id)
+            elif auction.auction_type == AuctionType.DEALER_TO_CUSTOMER:
+                addr = None
+                if reg.delivery_address_id:
+                    from models.address import Address
+                    addr = await db.get(Address, reg.delivery_address_id)
+                if addr and addr.state_id:
+                    buyer_state = await cls.resolve_state_name(db, addr.state_id)
+
+        prod_obj = await db.get(Product, auction.product_id) if auction.product_id else None
+        from services.tax_service import TaxService
+        tax_info = await TaxService.calculate_item_tax(
+            db=db,
+            base_price=float(unit_price),
+            qty=int(allocated_qty or 0),
+            product_id=auction.product_id,
+            buyer_state=buyer_state,
+            seller_state=seller_state,
+            is_inclusive=False,
+            product=prod_obj,
+            strict_state_validation=False,
+        )
+
+        is_inter_state = bool(tax_info.get("is_inter_state", False))
+        cgst_rate_raw = Decimal(str(tax_info.get("cgst_rate") or 0))
+        sgst_rate_raw = Decimal(str(tax_info.get("sgst_rate") or 0))
+        igst_rate_raw = Decimal(str(tax_info.get("igst_rate") or 0))
+        if is_inter_state:
+            gst_rate = igst_rate_raw.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            cgst_rate = Decimal("0.00")
+            sgst_rate = Decimal("0.00")
+            igst_rate = gst_rate
+        else:
+            gst_rate = (cgst_rate_raw + sgst_rate_raw).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            cgst_rate = cgst_rate_raw.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            sgst_rate = sgst_rate_raw.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            igst_rate = Decimal("0.00")
+
+        gst_amount = (taxable_amount * gst_rate / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if is_inter_state:
+            igst_amount = gst_amount
+            cgst_amount = Decimal("0.00")
+            sgst_amount = Decimal("0.00")
+        else:
+            cgst_amount = (gst_amount / Decimal("2")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            sgst_amount = (gst_amount - cgst_amount).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            igst_amount = Decimal("0.00")
+
+        total_payable = (taxable_amount + gst_amount).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        deposit_paid = (
+            Decimal(str(reg.total_deposit_paid or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if reg is not None
+            else Decimal("0.00")
+        )
+        deposit_applied = min(total_payable, deposit_paid).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        balance_payable = max(Decimal("0.00"), total_payable - deposit_applied).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+
+        return {
+            "taxable_amount": taxable_amount,
+            "gst_rate": gst_rate,
+            "gst_amount": gst_amount,
+            "cgst_rate": cgst_rate,
+            "sgst_rate": sgst_rate,
+            "igst_rate": igst_rate,
+            "cgst_amount": cgst_amount,
+            "sgst_amount": sgst_amount,
+            "igst_amount": igst_amount,
+            "is_inter_state": is_inter_state,
+            "buyer_state": buyer_state,
+            "seller_state": seller_state,
+            "total_payable": total_payable,
+            "deposit_paid": deposit_paid,
+            "deposit_applied": deposit_applied,
+            "balance_payable": balance_payable,
+        }
 
     @classmethod
     async def calculate_registration_deposit(
@@ -4226,11 +4748,16 @@ class AuctionService:
 
         allocated_qty = active_bid.allocated_qty if active_bid else 0
         is_winning = active_bid.is_winning if active_bid else False
-        total_estimate = (
-            float((Decimal(str(active_bid.bid_amount)) * active_bid.allocated_qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-            if active_bid and active_bid.is_winning
-            else 0.0
-        )
+        total_estimate = 0.0
+        if active_bid and active_bid.is_winning and active_bid.allocated_qty > 0:
+            est_fin = await cls.calculate_winner_financials(
+                db=db,
+                auction=auction,
+                winning_bid_price=active_bid.bid_amount,
+                allocated_qty=active_bid.allocated_qty,
+                reg=reg,
+            )
+            total_estimate = float(est_fin["total_payable"])
 
         active_bid_dto = (
             AuctionBidResponse(
@@ -4276,25 +4803,62 @@ class AuctionService:
         winner_id = None
         deadline = None
         tot_pay = None
+        tax_amt_val = None
+        gst_rate_val = None
+        gst_amt_val = None
+        cgst_rate_val = None
+        sgst_rate_val = None
+        igst_rate_val = None
+        cgst_amt_val = None
+        sgst_amt_val = None
+        igst_amt_val = None
+        is_inter_val = None
         bal_pay = None
+        bal_paid = None
         dep_app = None
         winner_pay_status = None
         dep_refund_status = None
         ord_id = None
         ord_num = None
         inv_num = None
+        forf_num = None
+        forf_status = None
         win_bid_price = None
         dep_paid_val = float(reg.total_deposit_paid or 0.0)
-        dep_status_val = reg.deposit_status.value if reg.deposit_status else None
+        has_deposit_required = bool(auction.deposit_enabled)
+        has_deposit_paid = has_deposit_required and dep_paid_val > 0.0
+        raw_dep_status = reg.deposit_status.value if reg.deposit_status else None
+        if not has_deposit_required or (dep_paid_val <= 0.0 and raw_dep_status == "FORFEITED"):
+            dep_status_val = "NOT_APPLICABLE"
+        else:
+            dep_status_val = raw_dep_status
 
         if winner:
             is_winning = True
             allocated_qty = winner.allocated_qty
             winner_id = winner.id
             deadline = winner.balance_payment_deadline
-            tot_pay = float(winner.total_payable)
-            bal_pay = float(winner.balance_payable)
-            dep_app = float(winner.deposit_applied)
+            fin = await cls.calculate_winner_financials(
+                db=db,
+                auction=auction,
+                winning_bid_price=winner.winning_bid_price,
+                allocated_qty=winner.allocated_qty,
+                reg=reg,
+            )
+            tax_amt_val = float(winner.taxable_amount) if winner.taxable_amount is not None else float(fin["taxable_amount"])
+            gst_rate_val = float(winner.gst_rate) if winner.gst_rate is not None else float(fin["gst_rate"])
+            gst_amt_val = float(winner.gst_amount) if winner.gst_amount is not None else float(fin["gst_amount"])
+            cgst_amt_val = float(winner.cgst_amount) if winner.cgst_amount is not None else float(fin["cgst_amount"])
+            sgst_amt_val = float(winner.sgst_amount) if winner.sgst_amount is not None else float(fin["sgst_amount"])
+            igst_amt_val = float(winner.igst_amount) if winner.igst_amount is not None else float(fin["igst_amount"])
+            is_inter_val = bool(winner.is_inter_state) if winner.is_inter_state is not None else bool(fin["is_inter_state"])
+            cgst_rate_val = float(fin["cgst_rate"])
+            sgst_rate_val = float(fin["sgst_rate"])
+            igst_rate_val = float(fin["igst_rate"])
+            tot_pay = float(winner.total_payable) if winner.taxable_amount is not None else float(fin["total_payable"])
+            dep_app = float(winner.deposit_applied) if winner.taxable_amount is not None else float(fin["deposit_applied"])
+            bal_pay = float(winner.balance_payable) if winner.taxable_amount is not None else float(fin["balance_payable"])
+            bal_paid = float(winner.balance_paid or 0.0)
             winner_pay_status = winner.payment_status.value
             win_bid_price = float(winner.winning_bid_price)
             ord_id = winner.order_id
@@ -4309,14 +4873,28 @@ class AuctionService:
                         select(OrderInvoice.invoice_number).where(OrderInvoice.order_id == ord_id)
                     )
                     inv_num = inv_res.scalar_one_or_none()
-            if winner.is_defaulted or reg.deposit_status == DepositPaymentStatus.FORFEITED:
-                dep_refund_status = "FORFEITED"
+            if winner.is_defaulted:
+                if has_deposit_paid and winner.deposit_forfeited:
+                    dep_refund_status = "FORFEITED"
+                    forf_status = "FORFEITED"
+                    fr_res = await db.execute(
+                        select(AuctionForfeitureReceipt).where(AuctionForfeitureReceipt.winner_id == winner.id)
+                    )
+                    fr_obj = fr_res.scalar_one_or_none()
+                    if fr_obj:
+                        forf_num = fr_obj.receipt_number
+                        forf_status = fr_obj.forfeiture_status
+                else:
+                    dep_refund_status = "NOT_APPLICABLE"
+                    forf_status = "NOT_APPLICABLE"
             else:
                 dep_refund_status = "NO_REFUND"
         elif auction.status in (AuctionStatus.CLOSED, AuctionStatus.CANCELLED):
             is_winning = False
             allocated_qty = 0
-            if reg.deposit_status == DepositPaymentStatus.REFUNDED:
+            if not has_deposit_paid:
+                dep_refund_status = "NOT_APPLICABLE"
+            elif reg.deposit_status == DepositPaymentStatus.REFUNDED:
                 dep_refund_status = "REFUNDED"
             elif reg.deposit_status == DepositPaymentStatus.REFUND_PENDING:
                 dep_refund_status = "REFUND_PENDING"
@@ -4324,7 +4902,7 @@ class AuctionService:
                 dep_refund_status = "REFUND_FAILED"
             elif reg.deposit_status == DepositPaymentStatus.FORFEITED:
                 dep_refund_status = "FORFEITED"
-            elif reg.deposit_status == DepositPaymentStatus.PAID and dep_paid_val > 0:
+            elif reg.deposit_status == DepositPaymentStatus.PAID:
                 dep_refund_status = "REFUND_PENDING"
             else:
                 dep_refund_status = "NO_REFUND"
@@ -4354,7 +4932,18 @@ class AuctionService:
             winner_id=winner_id,
             balance_payment_deadline=deadline,
             total_payable=tot_pay,
+            taxable_amount=tax_amt_val,
+            gst_rate=gst_rate_val,
+            gst_amount=gst_amt_val,
+            cgst_rate=cgst_rate_val,
+            sgst_rate=sgst_rate_val,
+            igst_rate=igst_rate_val,
+            cgst_amount=cgst_amt_val,
+            sgst_amount=sgst_amt_val,
+            igst_amount=igst_amt_val,
+            is_inter_state=is_inter_val,
             balance_payable=bal_pay,
+            balance_paid=bal_paid,
             deposit_applied=dep_app,
             deposit_refund_status=dep_refund_status,
             winner_payment_status=winner_pay_status,
@@ -4364,6 +4953,9 @@ class AuctionService:
             deposit_status=dep_status_val,
             order_number=ord_num,
             invoice_number=inv_num,
+            invoice_status=("GENERATED" if inv_num else ("NOT_YET_GENERATED" if ord_id else None)),
+            forfeiture_receipt_number=forf_num,
+            forfeiture_status=forf_status,
             outcome_status=outcome_status,
         )
 

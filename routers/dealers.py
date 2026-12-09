@@ -402,14 +402,17 @@ async def get_dealer_orders(
         .where(OrderItem.order_id == Order.id)
     )
     if dealer_id:
-        dealer_hub_subq = select(DeliveryHub.id).where(DeliveryHub.dealer_id == dealer_id)
-        item_match = item_match.where(
-            or_(
-                Product.dealer_id == dealer_id,
-                OrderItem.hub_id.in_(dealer_hub_subq),
-                Order.buyer_dealer_id == dealer_id,
+        is_hub_caller = current_user.role in [UserRole.HUB, UserRole.HUB_MANAGER, UserRole.HUB_STAFF, UserRole.HUB_DISPATCHER, UserRole.HUB_RETURNS]
+        if is_hub_caller or hub_id:
+            dealer_hub_subq = select(DeliveryHub.id).where(DeliveryHub.dealer_id == dealer_id)
+            item_match = item_match.where(
+                or_(
+                    Product.dealer_id == dealer_id,
+                    OrderItem.hub_id.in_(dealer_hub_subq),
+                )
             )
-        )
+        else:
+            item_match = item_match.where(Product.dealer_id == dealer_id)
     if hub_id:
         item_match = item_match.where(OrderItem.hub_id == hub_id)
 
@@ -481,20 +484,52 @@ async def get_dealer_orders(
             CustomerUser.full_name.ilike(search_query)
         ))
         
-    from datetime import datetime
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+
+    _ist = ZoneInfo("Asia/Kolkata")
+    sd_utc = None
+    ed_utc = None
+    ed_exclusive = False
     if start_date:
+        s_raw = start_date.strip()
         try:
-            sd = datetime.fromisoformat(start_date.replace("Z", "+00:00"))
-            base_query = base_query.where(Order.created_at >= sd)
+            if len(s_raw) == 10 and s_raw[4] == "-" and s_raw[7] == "-":
+                y, m, d = (int(p) for p in s_raw.split("-"))
+                sd_utc = datetime(y, m, d, 0, 0, 0, tzinfo=_ist).astimezone(timezone.utc)
+            else:
+                sd_parsed = datetime.fromisoformat(s_raw.replace("Z", "+00:00"))
+                if sd_parsed.tzinfo is None:
+                    sd_parsed = sd_parsed.replace(tzinfo=_ist)
+                sd_utc = sd_parsed.astimezone(timezone.utc)
         except ValueError:
-            pass
-            
+            raise HTTPException(status_code=400, detail="Invalid start_date format")
+
     if end_date:
+        e_raw = end_date.strip()
         try:
-            ed = datetime.fromisoformat(end_date.replace("Z", "+00:00"))
-            base_query = base_query.where(Order.created_at <= ed)
+            if len(e_raw) == 10 and e_raw[4] == "-" and e_raw[7] == "-":
+                y, m, d = (int(p) for p in e_raw.split("-"))
+                ed_utc = (datetime(y, m, d, 0, 0, 0, tzinfo=_ist) + timedelta(days=1)).astimezone(timezone.utc)
+                ed_exclusive = True
+            else:
+                ed_parsed = datetime.fromisoformat(e_raw.replace("Z", "+00:00"))
+                if ed_parsed.tzinfo is None:
+                    ed_parsed = ed_parsed.replace(tzinfo=_ist)
+                ed_utc = ed_parsed.astimezone(timezone.utc)
         except ValueError:
-            pass
+            raise HTTPException(status_code=400, detail="Invalid end_date format")
+
+    if sd_utc and ed_utc and ((ed_exclusive and sd_utc >= ed_utc) or (not ed_exclusive and sd_utc > ed_utc)):
+        raise HTTPException(status_code=400, detail="start_date cannot be later than end_date")
+
+    if sd_utc:
+        base_query = base_query.where(Order.created_at >= sd_utc)
+    if ed_utc:
+        if ed_exclusive:
+            base_query = base_query.where(Order.created_at < ed_utc)
+        else:
+            base_query = base_query.where(Order.created_at <= ed_utc)
 
     # To get total count (distinct orders)
     count_query = select(func.count()).select_from(base_query.subquery())
@@ -610,6 +645,7 @@ async def get_dealer_orders(
                      delivery_attempts=getattr(item, 'delivery_attempts', 0),
                      is_exchange=getattr(item_return, 'is_exchange', False) if item_return else False,
                      exchange_variant_id=getattr(item_return, 'exchange_variant_id', None) if item_return else None,
+                     variant_id=getattr(item, 'variant_id', None),
                      exchange_variant=item_return.exchange_variant.attributes if item_return and hasattr(item_return.exchange_variant, 'attributes') else None
                  ))
                  dealer_order_total += (item.quantity * item.price)
@@ -770,21 +806,47 @@ async def get_dashboard_stats(
         # hub_id = hub.id  <-- We intentionally don't force this now
 
 
-    from datetime import datetime
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
     from sqlalchemy import func, text, case, or_
-    
-    # Base conditions
+
+    _ist = ZoneInfo("Asia/Kolkata")
     filters = []
+    sd_utc = None
+    ed_utc = None
+    ed_exclusive = False
     if start_date:
+        s_raw = start_date.strip()
         try:
-            sd = datetime.fromisoformat(start_date.replace("Z", "+00:00"))
-            filters.append(Order.created_at >= sd)
-        except ValueError: pass
+            if len(s_raw) == 10 and s_raw[4] == "-" and s_raw[7] == "-":
+                y, m, d = (int(p) for p in s_raw.split("-"))
+                sd_utc = datetime(y, m, d, 0, 0, 0, tzinfo=_ist).astimezone(timezone.utc)
+            else:
+                sd_parsed = datetime.fromisoformat(s_raw.replace("Z", "+00:00"))
+                if sd_parsed.tzinfo is None:
+                    sd_parsed = sd_parsed.replace(tzinfo=_ist)
+                sd_utc = sd_parsed.astimezone(timezone.utc)
+            filters.append(Order.created_at >= sd_utc)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid start_date format")
     if end_date:
+        e_raw = end_date.strip()
         try:
-            ed = datetime.fromisoformat(end_date.replace("Z", "+00:00"))
-            filters.append(Order.created_at <= ed)
-        except ValueError: pass
+            if len(e_raw) == 10 and e_raw[4] == "-" and e_raw[7] == "-":
+                y, m, d = (int(p) for p in e_raw.split("-"))
+                ed_utc = (datetime(y, m, d, 0, 0, 0, tzinfo=_ist) + timedelta(days=1)).astimezone(timezone.utc)
+                ed_exclusive = True
+                filters.append(Order.created_at < ed_utc)
+            else:
+                ed_parsed = datetime.fromisoformat(e_raw.replace("Z", "+00:00"))
+                if ed_parsed.tzinfo is None:
+                    ed_parsed = ed_parsed.replace(tzinfo=_ist)
+                ed_utc = ed_parsed.astimezone(timezone.utc)
+                filters.append(Order.created_at <= ed_utc)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid end_date format")
+    if sd_utc and ed_utc and ((ed_exclusive and sd_utc >= ed_utc) or (not ed_exclusive and sd_utc > ed_utc)):
+        raise HTTPException(status_code=400, detail="start_date cannot be later than end_date")
 
     status_counts = {}
     
@@ -3346,7 +3408,7 @@ async def get_dealer_hubs(
             "email": hub.user.email if hub.user else None,
             "is_showroom": hub.is_showroom,
             "is_primary": bool(getattr(hub, "is_primary", False)),
-            "stock_count": stock_map.get(hub.id, 0) if product_id else None
+            "stock_count": max(0, stock_map.get(hub.id, 0) - auction_map.get(hub.id, 0)) if product_id else None
         }
         response.append(data)
     return response
@@ -3866,15 +3928,21 @@ async def assign_items_to_hub(
     if not dealer:
         raise HTTPException(status_code=404, detail="Dealer profile not found")
     hub_result = await db.execute(
-        select(DeliveryHub).where(DeliveryHub.id == payload.hub_id, DeliveryHub.dealer_id == dealer.id)
+        select(DeliveryHub).where(
+            DeliveryHub.id == payload.hub_id,
+            DeliveryHub.dealer_id == dealer.id,
+            DeliveryHub.is_active == True,
+        )
     )
     hub = hub_result.scalar_one_or_none()
     if not hub:
-        raise HTTPException(status_code=404, detail="Hub not found")
+        raise HTTPException(status_code=404, detail="Active delivery hub not found")
     updated = []
     now = datetime.now(timezone.utc)
     from models.inventory import ProductInventory
-    
+    from models.auction import Auction, AuctionStatus as UnifiedAuctionStatus
+    from sqlalchemy import func as sqlfunc
+
     for item_id in payload.order_item_ids:
         item_result = await db.execute(
             select(OrderItem)
@@ -3888,18 +3956,20 @@ async def assign_items_to_hub(
                 updated.append(item_id)
                 continue
 
+            effective_product_id = item.variant_id or item.product_id
+
             # If item was previously assigned to a different hub, restore stock to the old hub
             if item.hub_id and item.hub_id != payload.hub_id:
                 old_inv_res = await db.execute(
                     select(ProductInventory)
-                    .where(ProductInventory.product_id == item.product_id, ProductInventory.hub_id == item.hub_id)
+                    .where(ProductInventory.product_id == effective_product_id, ProductInventory.hub_id == item.hub_id)
                     .with_for_update()
                 )
                 old_inv = old_inv_res.scalar_one_or_none()
                 if old_inv:
                     old_inv.stock += item.quantity
                     db.add(StockMovement(
-                        product_id=item.product_id,
+                        product_id=effective_product_id,
                         movement_type=MovementType.RELEASE,
                         quantity=item.quantity,
                         stock_before=old_inv.stock - item.quantity,
@@ -3911,23 +3981,37 @@ async def assign_items_to_hub(
                         notes=f"Reassigned order item #{item.id} from hub #{item.hub_id} to hub '{hub.name}'"
                     ))
 
-            # Check hub-specific stock
+            # Check hub-specific stock using the authoritative product/variant inventory row
             inventory_result = await db.execute(
                 select(ProductInventory)
-                .where(ProductInventory.product_id == item.product_id, ProductInventory.hub_id == payload.hub_id)
+                .where(ProductInventory.product_id == effective_product_id, ProductInventory.hub_id == payload.hub_id)
                 .with_for_update()
             )
             inv = inventory_result.scalar_one_or_none()
-            
-            if not inv or inv.stock < item.quantity:
-                # Fetch product name for error
+
+            # Subtract active auction reservations for this product/variant at this hub
+            reserved_ids = [effective_product_id]
+            if item.variant_id and item.product_id != item.variant_id:
+                reserved_ids.append(item.product_id)
+            res_q = await db.execute(
+                select(sqlfunc.coalesce(sqlfunc.sum(Auction.total_qty), 0)).where(
+                    Auction.hub_id == payload.hub_id,
+                    Auction.product_id.in_(reserved_ids),
+                    Auction.status.in_([UnifiedAuctionStatus.ACTIVE, UnifiedAuctionStatus.PUBLISHED]),
+                )
+            )
+            reserved_qty = int(res_q.scalar() or 0)
+            physical_stock = inv.stock if inv else 0
+            available_stock = max(0, physical_stock - reserved_qty)
+
+            if not inv or available_stock < item.quantity:
                 product_result = await db.execute(select(Product.name).where(Product.id == item.product_id))
                 prod_name = product_result.scalar_one_or_none() or f"Product ID {item.product_id}"
                 raise HTTPException(
-                    status_code=400, 
-                    detail=f"Insufficient stock for '{prod_name}' at hub '{hub.name}'. Requested: {item.quantity}, Available: {inv.stock if inv else 0}"
+                    status_code=400,
+                    detail=f"Insufficient stock for '{prod_name}' at hub '{hub.name}'. Requested: {item.quantity}, Available: {available_stock}"
                 )
-            
+
             # Deduct stock from the selected hub
             stock_before = inv.stock
             inv.stock -= item.quantity
@@ -3935,7 +4019,7 @@ async def assign_items_to_hub(
 
             # Record stock movement
             db.add(StockMovement(
-                product_id=item.product_id,
+                product_id=effective_product_id,
                 movement_type=MovementType.PURCHASE,
                 quantity=-item.quantity,
                 stock_before=stock_before,

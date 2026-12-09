@@ -314,6 +314,13 @@ class AuctionWinner(Base):
     
     winning_bid_price = Column(Numeric(12, 2), nullable=False)
     allocated_qty = Column(Integer, nullable=False)
+    taxable_amount = Column(Numeric(12, 2), nullable=True)
+    gst_rate = Column(Numeric(6, 2), nullable=True)
+    gst_amount = Column(Numeric(12, 2), nullable=True)
+    cgst_amount = Column(Numeric(12, 2), nullable=True)
+    sgst_amount = Column(Numeric(12, 2), nullable=True)
+    igst_amount = Column(Numeric(12, 2), nullable=True)
+    is_inter_state = Column(Boolean, nullable=True)
     total_payable = Column(Numeric(12, 2), nullable=False)
     deposit_applied = Column(Numeric(12, 2), nullable=False, default=0.00)
     balance_payable = Column(Numeric(12, 2), nullable=False)
@@ -346,6 +353,43 @@ class AuctionWinner(Base):
     customer = relationship("CustomerUser")
     dealer = relationship("Dealer")
     order = relationship("Order", foreign_keys=[order_id])
+    forfeiture_receipt = relationship("AuctionForfeitureReceipt", back_populates="winner", uselist=False)
+
+
+class AuctionForfeitureReceipt(Base):
+    __tablename__ = "auction_forfeiture_receipts"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
+    receipt_number = Column(String, unique=True, nullable=False, index=True)
+    winner_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("auction_winners.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+        index=True,
+    )
+    auction_id = Column(UUID(as_uuid=True), ForeignKey("auctions.id", ondelete="CASCADE"), nullable=False, index=True)
+    registration_id = Column(UUID(as_uuid=True), ForeignKey("unified_auction_registrations.id"), nullable=False)
+    deposit_payment_id = Column(Integer, ForeignKey("payments.id"), nullable=True)
+
+    deposit_transaction_id = Column(String, nullable=True)
+    deposit_payment_date = Column(DateTime(timezone=True), nullable=True)
+    deposit_amount_received = Column(Numeric(12, 2), nullable=False)
+    outstanding_balance_unpaid = Column(Numeric(12, 2), nullable=False)
+    balance_payment_deadline = Column(DateTime(timezone=True), nullable=False)
+    defaulted_at = Column(DateTime(timezone=True), nullable=False)
+    forfeited_amount = Column(Numeric(12, 2), nullable=False)
+    forfeiture_status = Column(String, nullable=False, default="FORFEITED")
+
+    winner_name = Column(String, nullable=True)
+    winner_identifier = Column(String, nullable=True)
+    auction_title = Column(String, nullable=True)
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    winner = relationship("AuctionWinner", back_populates="forfeiture_receipt")
+    auction = relationship("Auction")
+    registration = relationship("UnifiedAuctionRegistration")
 
 
 # Backward-compatible aliases for developers importing from models.auction

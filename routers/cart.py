@@ -1326,6 +1326,7 @@ async def download_order_invoice(
         .options(
             selectinload(OrderModel.items).joinedload(OrderItemModel.product).joinedload(ProductModel.dealer),
             selectinload(OrderModel.items).joinedload(OrderItemModel.product).joinedload(ProductModel.partner),
+            selectinload(OrderModel.items).joinedload(OrderItemModel.product).joinedload(ProductModel.brand),
             selectinload(OrderModel.items).joinedload(OrderItemModel.hub),
             selectinload(OrderModel.invoices),
             joinedload(OrderModel.shipping_address).joinedload(AddressModel.state_rel),
@@ -1395,6 +1396,11 @@ async def download_order_invoice(
 
     invoice = order.invoices[0] if order.invoices else None
     if not invoice:
+        if getattr(order, "is_auction_order", False):
+            raise HTTPException(
+                status_code=400,
+                detail="Auction GST invoice is not yet generated. It will be generated once the seller marks the order as PACKED.",
+            )
         from services.tax_service import TaxService
         invoice = OrderInvoiceModel(
             order_id=order.id,

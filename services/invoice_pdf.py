@@ -375,7 +375,9 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
         order_tax = round_curr(sum(getattr(it, 'tax_amount', 0.0) or 0.0 for it in order_items))
 
     is_tax_inclusive = True
-    if order_total > 0.0:
+    if getattr(order, 'is_auction_order', False):
+        is_tax_inclusive = False
+    elif order_total > 0.0:
         incl_candidate = round_curr(max(0.0, order_subtotal - order_discount) + order_deliv + order_plat)
         excl_candidate = round_curr(max(0.0, order_subtotal - order_discount) + order_tax + order_deliv + order_plat)
         if abs(order_total - excl_candidate) < 0.05 and abs(order_total - incl_candidate) >= 0.05:
@@ -391,7 +393,60 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
     total_prod_tax = 0.0
     total_prod_gross = 0.0
 
-    for idx, item in enumerate(order_items):
+    is_auction_order = bool(getattr(order, 'is_auction_order', False)) if order else False
+    auction_snapshots = getattr(invoice, 'line_items_snapshot', None) if is_auction_order else None
+    if auction_snapshots:
+        import html as _html
+        for idx, snap in enumerate(auction_snapshots):
+            prod_id_str = str(snap.get('product_id') or '')[:8] or f"PRD-{idx+1}"
+            if prod_id_str not in prod_ids:
+                prod_ids.append(prod_id_str)
+            desc_lines = [l for l in str(snap.get('description_text') or snap.get('product_name') or '').split('\n') if l.strip()]
+            first_line = _html.escape(desc_lines[0]) if desc_lines else _html.escape(str(snap.get('product_name') or 'Product'))
+            desc_html = f"<b>{first_line}</b>"
+            for extra in desc_lines[1:]:
+                desc_html += f"<br/><font color='#475569' size='6.5'>{_html.escape(extra)}</font>"
+            if snap.get('hsn_code'):
+                desc_html += f"<br/><font color='#333333'><b>HSN:</b> {_html.escape(str(snap['hsn_code']))}</font>"
+
+            item_qty = int(snap.get('quantity') or 1)
+            unit_display_price = round_curr(float(snap.get('unit_price') or 0.0))
+            net_amt = round_curr(float(snap.get('taxable_amount') or 0.0))
+            item_tax_amt = round_curr(float(snap.get('tax_amount') or 0.0))
+            item_total = round_curr(float(snap.get('line_total') or (net_amt + item_tax_amt)))
+            display_rate = float(snap.get('gst_rate') or 0.0)
+            is_item_inter = bool(snap.get('is_inter_state', is_inter_state_order))
+            if is_item_inter:
+                tax_rate_html = f"{display_rate:g}%" if display_rate > 0 else "0%"
+                tax_type_html = "IGST"
+                tax_amt_html = f"₹{round_curr(float(snap.get('igst_amount') or item_tax_amt)):.2f}"
+            else:
+                c_rate = float(snap.get('cgst_rate') or (display_rate / 2.0))
+                s_rate = float(snap.get('sgst_rate') or (display_rate - c_rate))
+                c_amt = round_curr(float(snap.get('cgst_amount') or (item_tax_amt / 2.0)))
+                s_amt = round_curr(float(snap.get('sgst_amount') or (item_tax_amt - c_amt)))
+                tax_rate_html = f"{c_rate:g}%<br/>{s_rate:g}%" if display_rate > 0 else "0%"
+                tax_type_html = "CGST<br/>SGST"
+                tax_amt_html = f"₹{c_amt:.2f}<br/>₹{s_amt:.2f}" if display_rate > 0 else "₹0.00<br/>₹0.00"
+
+            prod_table_data.append([
+                Paragraph(str(idx + 1), style_td_center),
+                Paragraph(prod_id_str, style_td_center),
+                Paragraph(desc_html, style_td),
+                Paragraph(f"₹{unit_display_price:.2f}", style_td_right),
+                Paragraph(str(item_qty), style_td_center),
+                Paragraph("₹0.00", style_td_right),
+                Paragraph(f"₹{net_amt:.2f}", style_td_right),
+                Paragraph(tax_rate_html, style_td_center),
+                Paragraph(tax_type_html, style_td_center),
+                Paragraph(tax_amt_html, style_td_right),
+                Paragraph(f"₹{item_total:.2f}", style_td_right)
+            ])
+            total_prod_net = round_curr(total_prod_net + net_amt)
+            total_prod_tax = round_curr(total_prod_tax + item_tax_amt)
+            total_prod_gross = round_curr(total_prod_gross + item_total)
+
+    for idx, item in enumerate([] if auction_snapshots else order_items):
         prod_id_str = str(getattr(item, 'product_id', ''))[:8] if getattr(item, 'product_id', None) else f"PRD-{idx+1}"
         if prod_id_str not in prod_ids:
             prod_ids.append(prod_id_str)
@@ -446,7 +501,11 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
             unit_display_price = round_curr(net_amt / item_qty) if item_qty > 0 else net_amt
         else:
             net_amt = item_charge
-            item_tax_amt = calc_gst_pct(net_amt, display_rate) if display_rate > 0.0 else 0.0
+            persisted_tax = round_curr(getattr(item, 'tax_amount', 0.0) or 0.0)
+            if getattr(order, 'is_auction_order', False) and persisted_tax > 0.0:
+                item_tax_amt = persisted_tax
+            else:
+                item_tax_amt = calc_gst_pct(net_amt, display_rate) if display_rate > 0.0 else 0.0
             item_total = round_curr(net_amt + item_tax_amt)
             unit_display_price = raw_price
 
@@ -516,198 +575,210 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
     story.append(t_prod)
     story.append(Spacer(1, 10))
 
-    # SECTION 2: MARKETPLACE FEES
-    story.append(Paragraph("<b>2. MARKETPLACE FEES</b>", style_section_title))
-    story.append(Spacer(1, 4))
-    mkt_table_data = [make_table_header()]
+    is_auction_order = bool(getattr(order, 'is_auction_order', False)) if order else False
+    mkt_net_amt = 0.0
+    mkt_tax_amt = 0.0
+    mkt_total_amt = 0.0
+    ship_net_amt = 0.0
+    ship_tax_amt = 0.0
+    ship_total_amt = 0.0
+    mktg_net_amt = 0.0
+    mktg_tax_amt = 0.0
+    mktg_total_amt = 0.0
 
-    mkt_fee_gst_rate_val = None
-    if order_items:
-        mkt_fee_gst_rate_val = next((getattr(it, 'marketplace_fee_gst_rate', None) for it in order_items if getattr(it, 'marketplace_fee_gst_rate', None) is not None), None)
-    mkt_rate_factor = float(mkt_fee_gst_rate_val) if mkt_fee_gst_rate_val is not None else 0.18
-    mkt_rate_pct = mkt_rate_factor * 100.0 if mkt_rate_factor < 1.0 else mkt_rate_factor
+    # SECTION 2: MARKETPLACE FEES (excluded for auction orders)
+    if not is_auction_order:
+        story.append(Paragraph("<b>2. MARKETPLACE FEES</b>", style_section_title))
+        story.append(Spacer(1, 4))
+        mkt_table_data = [make_table_header()]
 
-    saved_mkt_base = round_curr(sum(getattr(item, 'marketplace_customer_charge', 0.0) or 0.0 for item in order_items)) if order_items else 0.0
-    saved_mkt_total = round_curr(sum(getattr(item, 'platform_fee', 0.0) or 0.0 for item in order_items)) if order_items else 0.0
-    order_plat_fee = round_curr(getattr(order, 'platform_fee_amount', 0.0) or 0.0)
-    eff_mkt_total = saved_mkt_total if saved_mkt_total > 0 else order_plat_fee
+        mkt_fee_gst_rate_val = None
+        if order_items:
+            mkt_fee_gst_rate_val = next((getattr(it, 'marketplace_fee_gst_rate', None) for it in order_items if getattr(it, 'marketplace_fee_gst_rate', None) is not None), None)
+        mkt_rate_factor = float(mkt_fee_gst_rate_val) if mkt_fee_gst_rate_val is not None else 0.18
+        mkt_rate_pct = mkt_rate_factor * 100.0 if mkt_rate_factor < 1.0 else mkt_rate_factor
 
-    if saved_mkt_total > 0 and saved_mkt_base > 0 and saved_mkt_total > saved_mkt_base:
-        mkt_net_amt = saved_mkt_base
-        mkt_total_amt = saved_mkt_total
-        mkt_tax_amt = round_curr(mkt_total_amt - mkt_net_amt)
-    elif eff_mkt_total > 0:
-        mkt_total_amt = eff_mkt_total
-        if mkt_rate_pct > 0:
-            mkt_net_amt = round_curr(mkt_total_amt / (1.0 + mkt_rate_pct / 100.0))
+        saved_mkt_base = round_curr(sum(getattr(item, 'marketplace_customer_charge', 0.0) or 0.0 for item in order_items)) if order_items else 0.0
+        saved_mkt_total = round_curr(sum(getattr(item, 'platform_fee', 0.0) or 0.0 for item in order_items)) if order_items else 0.0
+        order_plat_fee = round_curr(getattr(order, 'platform_fee_amount', 0.0) or 0.0)
+        eff_mkt_total = saved_mkt_total if saved_mkt_total > 0 else order_plat_fee
+
+        if saved_mkt_total > 0 and saved_mkt_base > 0 and saved_mkt_total > saved_mkt_base:
+            mkt_net_amt = saved_mkt_base
+            mkt_total_amt = saved_mkt_total
             mkt_tax_amt = round_curr(mkt_total_amt - mkt_net_amt)
+        elif eff_mkt_total > 0:
+            mkt_total_amt = eff_mkt_total
+            if mkt_rate_pct > 0:
+                mkt_net_amt = round_curr(mkt_total_amt / (1.0 + mkt_rate_pct / 100.0))
+                mkt_tax_amt = round_curr(mkt_total_amt - mkt_net_amt)
+            else:
+                mkt_net_amt = mkt_total_amt
+                mkt_tax_amt = 0.0
+        elif saved_mkt_base > 0:
+            mkt_total_amt = saved_mkt_base
+            if mkt_rate_pct > 0:
+                mkt_net_amt = round_curr(mkt_total_amt / (1.0 + mkt_rate_pct / 100.0))
+                mkt_tax_amt = round_curr(mkt_total_amt - mkt_net_amt)
+            else:
+                mkt_net_amt = mkt_total_amt
+                mkt_tax_amt = 0.0
         else:
-            mkt_net_amt = mkt_total_amt
+            mkt_net_amt = 0.0
             mkt_tax_amt = 0.0
-    elif saved_mkt_base > 0:
-        mkt_total_amt = saved_mkt_base
-        if mkt_rate_pct > 0:
-            mkt_net_amt = round_curr(mkt_total_amt / (1.0 + mkt_rate_pct / 100.0))
-            mkt_tax_amt = round_curr(mkt_total_amt - mkt_net_amt)
+            mkt_total_amt = 0.0
+
+        mkt_sac_code = marketplace_sac or "998314"
+        mkt_desc_html = f"<b>Marketplace Platform Services</b><br/><font color='#333333'><b>SAC:</b> {mkt_sac_code}</font>"
+
+        if is_inter_state_order:
+            mkt_igst_amt = mkt_tax_amt
+            mkt_rate_html = f"{mkt_rate_pct:g}%"
+            mkt_type_html = "IGST"
+            mkt_tax_amt_html = f"₹{mkt_igst_amt:.2f}"
         else:
-            mkt_net_amt = mkt_total_amt
-            mkt_tax_amt = 0.0
-    else:
-        mkt_net_amt = 0.0
-        mkt_tax_amt = 0.0
-        mkt_total_amt = 0.0
+            half_rate = mkt_rate_pct / 2.0
+            mkt_cgst_amt = round_curr(mkt_tax_amt / 2.0)
+            mkt_sgst_amt = round_curr(mkt_tax_amt - mkt_cgst_amt)
+            mkt_rate_html = f"{half_rate:g}%<br/>{half_rate:g}%"
+            mkt_type_html = "CGST<br/>SGST"
+            mkt_tax_amt_html = f"₹{mkt_cgst_amt:.2f}<br/>₹{mkt_sgst_amt:.2f}"
 
-    mkt_sac_code = marketplace_sac or "998314"
-    mkt_desc_html = f"<b>Marketplace Platform Services</b><br/><font color='#333333'><b>SAC:</b> {mkt_sac_code}</font>"
+        mkt_table_data.append([
+            Paragraph("1", style_td_center),
+            Paragraph(display_prod_id, style_td_center),
+            Paragraph(mkt_desc_html, style_td),
+            Paragraph(f"₹{mkt_net_amt:.2f}", style_td_right),
+            Paragraph("1", style_td_center),
+            Paragraph("₹0.00", style_td_right),
+            Paragraph(f"₹{mkt_net_amt:.2f}", style_td_right),
+            Paragraph(mkt_rate_html, style_td_center),
+            Paragraph(mkt_type_html, style_td_center),
+            Paragraph(mkt_tax_amt_html, style_td_right),
+            Paragraph(f"₹{mkt_total_amt:.2f}", style_td_right)
+        ])
+        mkt_table_data.append([
+            Paragraph("<b>MARKETPLACE FEES TOTAL:</b>", style_bold),
+            "", "", "", "", "",
+            Paragraph(f"<b>₹{mkt_net_amt:.2f}</b>", style_bold_right),
+            "", "",
+            Paragraph(f"<b>₹{mkt_tax_amt:.2f}</b>", style_bold_right),
+            Paragraph(f"<b>₹{mkt_total_amt:.2f}</b>", style_bold_right)
+        ])
 
-    if is_inter_state_order:
-        mkt_igst_amt = mkt_tax_amt
-        mkt_rate_html = f"{mkt_rate_pct:g}%"
-        mkt_type_html = "IGST"
-        mkt_tax_amt_html = f"₹{mkt_igst_amt:.2f}"
-    else:
-        half_rate = mkt_rate_pct / 2.0
-        mkt_cgst_amt = round_curr(mkt_tax_amt / 2.0)
-        mkt_sgst_amt = round_curr(mkt_tax_amt - mkt_cgst_amt)
-        mkt_rate_html = f"{half_rate:g}%<br/>{half_rate:g}%"
-        mkt_type_html = "CGST<br/>SGST"
-        mkt_tax_amt_html = f"₹{mkt_cgst_amt:.2f}<br/>₹{mkt_sgst_amt:.2f}"
+        t_mkt = Table(mkt_table_data, colWidths=col_widths, repeatRows=1)
+        t_mkt.setStyle(TableStyle([
+            ('BOX', (0, 0), (-1, -1), 0.75, colors.HexColor('#1E1B4B')),
+            ('INNERGRID', (0, 0), (-1, -2), 0.5, colors.HexColor('#E2E8F0')),
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#F0FDF4')),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('SPAN', (0, -1), (5, -1)),
+            ('LINEABOVE', (0, -1), (-1, -1), 0.75, colors.HexColor('#1E1B4B')),
+            ('TOPPADDING', (0, 0), (-1, -1), 4),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+        ]))
+        story.append(t_mkt)
+        story.append(Spacer(1, 10))
 
-    mkt_table_data.append([
-        Paragraph("1", style_td_center),
-        Paragraph(display_prod_id, style_td_center),
-        Paragraph(mkt_desc_html, style_td),
-        Paragraph(f"₹{mkt_net_amt:.2f}", style_td_right),
-        Paragraph("1", style_td_center),
-        Paragraph("₹0.00", style_td_right),
-        Paragraph(f"₹{mkt_net_amt:.2f}", style_td_right),
-        Paragraph(mkt_rate_html, style_td_center),
-        Paragraph(mkt_type_html, style_td_center),
-        Paragraph(mkt_tax_amt_html, style_td_right),
-        Paragraph(f"₹{mkt_total_amt:.2f}", style_td_right)
-    ])
-    mkt_table_data.append([
-        Paragraph("<b>MARKETPLACE FEES TOTAL:</b>", style_bold),
-        "", "", "", "", "",
-        Paragraph(f"<b>₹{mkt_net_amt:.2f}</b>", style_bold_right),
-        "", "",
-        Paragraph(f"<b>₹{mkt_tax_amt:.2f}</b>", style_bold_right),
-        Paragraph(f"<b>₹{mkt_total_amt:.2f}</b>", style_bold_right)
-    ])
+        # SECTION 3: SHIPPING SERVICES
+        story.append(Paragraph("<b>3. SHIPPING SERVICES</b>", style_section_title))
+        story.append(Spacer(1, 4))
+        ship_table_data = [make_table_header()]
 
-    t_mkt = Table(mkt_table_data, colWidths=col_widths, repeatRows=1)
-    t_mkt.setStyle(TableStyle([
-        ('BOX', (0, 0), (-1, -1), 0.75, colors.HexColor('#1E1B4B')),
-        ('INNERGRID', (0, 0), (-1, -2), 0.5, colors.HexColor('#E2E8F0')),
-        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#F0FDF4')),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('SPAN', (0, -1), (5, -1)),
-        ('LINEABOVE', (0, -1), (-1, -1), 0.75, colors.HexColor('#1E1B4B')),
-        ('TOPPADDING', (0, 0), (-1, -1), 4),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-    ]))
-    story.append(t_mkt)
-    story.append(Spacer(1, 10))
+        ship_sac_code = logistics_sac or "996812"
+        ship_desc_html = f"<b>Logistics & Shipping Services</b><br/><font color='#333333'><b>SAC:</b> {ship_sac_code}</font>"
 
-    # SECTION 3: SHIPPING SERVICES
-    story.append(Paragraph("<b>3. SHIPPING SERVICES</b>", style_section_title))
-    story.append(Spacer(1, 4))
-    ship_table_data = [make_table_header()]
+        ship_fee_gst_rate_val = None
+        if order_items:
+            ship_fee_gst_rate_val = next(
+                (getattr(it, 'customer_delivery_gst_rate', None) or getattr(it, 'logistics_fee_gst_rate', None)
+                 for it in order_items
+                 if getattr(it, 'customer_delivery_gst_rate', None) is not None or getattr(it, 'logistics_fee_gst_rate', None) is not None),
+                None
+            )
+        ship_rate_factor = float(ship_fee_gst_rate_val) if ship_fee_gst_rate_val is not None else 0.18
+        ship_rate_pct = ship_rate_factor * 100.0 if ship_rate_factor < 1.0 else ship_rate_factor
 
-    ship_sac_code = logistics_sac or "996812"
-    ship_desc_html = f"<b>Logistics & Shipping Services</b><br/><font color='#333333'><b>SAC:</b> {ship_sac_code}</font>"
+        saved_ship_base = round_curr(sum(getattr(item, 'logistics_customer_charge', 0.0) or 0.0 for item in order_items)) if order_items else 0.0
+        saved_ship_tax = round_curr(sum(getattr(item, 'customer_delivery_gst_amount', 0.0) or 0.0 for item in order_items)) if order_items else 0.0
+        order_ship_total = round_curr(float(getattr(order, 'delivery_charge', 0.0) or 0.0))
 
-    ship_fee_gst_rate_val = None
-    if order_items:
-        ship_fee_gst_rate_val = next(
-            (getattr(it, 'customer_delivery_gst_rate', None) or getattr(it, 'logistics_fee_gst_rate', None)
-             for it in order_items
-             if getattr(it, 'customer_delivery_gst_rate', None) is not None or getattr(it, 'logistics_fee_gst_rate', None) is not None),
-            None
-        )
-    ship_rate_factor = float(ship_fee_gst_rate_val) if ship_fee_gst_rate_val is not None else 0.18
-    ship_rate_pct = ship_rate_factor * 100.0 if ship_rate_factor < 1.0 else ship_rate_factor
-
-    saved_ship_base = round_curr(sum(getattr(item, 'logistics_customer_charge', 0.0) or 0.0 for item in order_items)) if order_items else 0.0
-    saved_ship_tax = round_curr(sum(getattr(item, 'customer_delivery_gst_amount', 0.0) or 0.0 for item in order_items)) if order_items else 0.0
-    order_ship_total = round_curr(float(getattr(order, 'delivery_charge', 0.0) or 0.0))
-
-    if saved_ship_base > 0 and saved_ship_tax > 0:
-        ship_net_amt = saved_ship_base
-        ship_tax_amt = saved_ship_tax
-        ship_total_amt = round_curr(saved_ship_base + saved_ship_tax)
-    elif order_ship_total > 0:
-        ship_total_amt = order_ship_total
-        if ship_rate_pct > 0:
-            ship_net_amt = round_curr(ship_total_amt / (1.0 + ship_rate_pct / 100.0))
-            ship_tax_amt = round_curr(ship_total_amt - ship_net_amt)
+        if saved_ship_base > 0 and saved_ship_tax > 0:
+            ship_net_amt = saved_ship_base
+            ship_tax_amt = saved_ship_tax
+            ship_total_amt = round_curr(saved_ship_base + saved_ship_tax)
+        elif order_ship_total > 0:
+            ship_total_amt = order_ship_total
+            if ship_rate_pct > 0:
+                ship_net_amt = round_curr(ship_total_amt / (1.0 + ship_rate_pct / 100.0))
+                ship_tax_amt = round_curr(ship_total_amt - ship_net_amt)
+            else:
+                ship_net_amt = ship_total_amt
+                ship_tax_amt = 0.0
+        elif saved_ship_base > 0:
+            ship_total_amt = saved_ship_base
+            if ship_rate_pct > 0:
+                ship_net_amt = round_curr(ship_total_amt / (1.0 + ship_rate_pct / 100.0))
+                ship_tax_amt = round_curr(ship_total_amt - ship_net_amt)
+            else:
+                ship_net_amt = ship_total_amt
+                ship_tax_amt = 0.0
         else:
-            ship_net_amt = ship_total_amt
+            ship_net_amt = 0.0
             ship_tax_amt = 0.0
-    elif saved_ship_base > 0:
-        ship_total_amt = saved_ship_base
-        if ship_rate_pct > 0:
-            ship_net_amt = round_curr(ship_total_amt / (1.0 + ship_rate_pct / 100.0))
-            ship_tax_amt = round_curr(ship_total_amt - ship_net_amt)
+            ship_total_amt = 0.0
+
+        if is_inter_state_order:
+            ship_igst_amt = ship_tax_amt
+            ship_rate_html = f"{ship_rate_pct:g}%"
+            ship_type_html = "IGST"
+            ship_tax_amt_html = f"₹{ship_igst_amt:.2f}"
         else:
-            ship_net_amt = ship_total_amt
-            ship_tax_amt = 0.0
-    else:
-        ship_net_amt = 0.0
-        ship_tax_amt = 0.0
-        ship_total_amt = 0.0
+            half_rate = ship_rate_pct / 2.0
+            ship_cgst_amt = round_curr(ship_tax_amt / 2.0)
+            ship_sgst_amt = round_curr(ship_tax_amt - ship_cgst_amt)
+            ship_rate_html = f"{half_rate:g}%<br/>{half_rate:g}%"
+            ship_type_html = "CGST<br/>SGST"
+            ship_tax_amt_html = f"₹{ship_cgst_amt:.2f}<br/>₹{ship_sgst_amt:.2f}"
 
-    if is_inter_state_order:
-        ship_igst_amt = ship_tax_amt
-        ship_rate_html = f"{ship_rate_pct:g}%"
-        ship_type_html = "IGST"
-        ship_tax_amt_html = f"₹{ship_igst_amt:.2f}"
-    else:
-        half_rate = ship_rate_pct / 2.0
-        ship_cgst_amt = round_curr(ship_tax_amt / 2.0)
-        ship_sgst_amt = round_curr(ship_tax_amt - ship_cgst_amt)
-        ship_rate_html = f"{half_rate:g}%<br/>{half_rate:g}%"
-        ship_type_html = "CGST<br/>SGST"
-        ship_tax_amt_html = f"₹{ship_cgst_amt:.2f}<br/>₹{ship_sgst_amt:.2f}"
+        ship_table_data.append([
+            Paragraph("1", style_td_center),
+            Paragraph(display_prod_id, style_td_center),
+            Paragraph(ship_desc_html, style_td),
+            Paragraph(f"₹{ship_net_amt:.2f}", style_td_right),
+            Paragraph("1", style_td_center),
+            Paragraph("₹0.00", style_td_right),
+            Paragraph(f"₹{ship_net_amt:.2f}", style_td_right),
+            Paragraph(ship_rate_html, style_td_center),
+            Paragraph(ship_type_html, style_td_center),
+            Paragraph(ship_tax_amt_html, style_td_right),
+            Paragraph(f"₹{ship_total_amt:.2f}", style_td_right)
+        ])
+        ship_table_data.append([
+            Paragraph("<b>SHIPPING SERVICES TOTAL:</b>", style_bold),
+            "", "", "", "", "",
+            Paragraph(f"<b>₹{ship_net_amt:.2f}</b>", style_bold_right),
+            "", "",
+            Paragraph(f"<b>₹{ship_tax_amt:.2f}</b>", style_bold_right),
+            Paragraph(f"<b>₹{ship_total_amt:.2f}</b>", style_bold_right)
+        ])
 
-    ship_table_data.append([
-        Paragraph("1", style_td_center),
-        Paragraph(display_prod_id, style_td_center),
-        Paragraph(ship_desc_html, style_td),
-        Paragraph(f"₹{ship_net_amt:.2f}", style_td_right),
-        Paragraph("1", style_td_center),
-        Paragraph("₹0.00", style_td_right),
-        Paragraph(f"₹{ship_net_amt:.2f}", style_td_right),
-        Paragraph(ship_rate_html, style_td_center),
-        Paragraph(ship_type_html, style_td_center),
-        Paragraph(ship_tax_amt_html, style_td_right),
-        Paragraph(f"₹{ship_total_amt:.2f}", style_td_right)
-    ])
-    ship_table_data.append([
-        Paragraph("<b>SHIPPING SERVICES TOTAL:</b>", style_bold),
-        "", "", "", "", "",
-        Paragraph(f"<b>₹{ship_net_amt:.2f}</b>", style_bold_right),
-        "", "",
-        Paragraph(f"<b>₹{ship_tax_amt:.2f}</b>", style_bold_right),
-        Paragraph(f"<b>₹{ship_total_amt:.2f}</b>", style_bold_right)
-    ])
+        t_ship = Table(ship_table_data, colWidths=col_widths, repeatRows=1)
+        t_ship.setStyle(TableStyle([
+            ('BOX', (0, 0), (-1, -1), 0.75, colors.HexColor('#1E1B4B')),
+            ('INNERGRID', (0, 0), (-1, -2), 0.5, colors.HexColor('#E2E8F0')),
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#FFFBEB')),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('SPAN', (0, -1), (5, -1)),
+            ('LINEABOVE', (0, -1), (-1, -1), 0.75, colors.HexColor('#1E1B4B')),
+            ('TOPPADDING', (0, 0), (-1, -1), 4),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+        ]))
+        story.append(t_ship)
+        story.append(Spacer(1, 10))
 
-    t_ship = Table(ship_table_data, colWidths=col_widths, repeatRows=1)
-    t_ship.setStyle(TableStyle([
-        ('BOX', (0, 0), (-1, -1), 0.75, colors.HexColor('#1E1B4B')),
-        ('INNERGRID', (0, 0), (-1, -2), 0.5, colors.HexColor('#E2E8F0')),
-        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#FFFBEB')),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('SPAN', (0, -1), (5, -1)),
-        ('LINEABOVE', (0, -1), (-1, -1), 0.75, colors.HexColor('#1E1B4B')),
-        ('TOPPADDING', (0, 0), (-1, -1), 4),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-    ]))
-    story.append(t_ship)
-    story.append(Spacer(1, 10))
-
-    # SECTION 4: MARKETING SERVICES (rendered when marketing_customer_charge > 0)
-    mktg_cust_charge = sum(getattr(item, 'marketing_customer_charge', 0.0) or 0.0 for item in order_items) if order_items else 0.0
+    # SECTION 4: MARKETING SERVICES (rendered when marketing_customer_charge > 0 and not auction order)
+    mktg_cust_charge = 0.0 if is_auction_order else (sum(getattr(item, 'marketing_customer_charge', 0.0) or 0.0 for item in order_items) if order_items else 0.0)
     mktg_net_amt = round_curr(mktg_cust_charge)
     mktg_tax_amt = 0.0
     mktg_total_amt = 0.0
@@ -788,13 +859,23 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
     grand_total = round_curr(total_prod_gross + mkt_total_amt + ship_total_amt + mktg_total_amt)
 
     first_prod_label = order_items[0].product.name[:25] if order_items and getattr(order_items[0], 'product', None) else "Items"
-    summary_bullets = [
-        f"• Product ({first_prod_label}): ₹{total_prod_gross:.2f} (Basic: ₹{total_prod_net:.2f} + GST: ₹{total_prod_tax:.2f})",
-        f"• Marketplace Fees: ₹{mkt_total_amt:.2f} (Basic: ₹{mkt_net_amt:.2f} + GST: ₹{mkt_tax_amt:.2f})",
-        f"• Shipping Services: ₹{ship_total_amt:.2f} (Basic: ₹{ship_net_amt:.2f} + GST: ₹{ship_tax_amt:.2f})",
-    ]
-    if mktg_total_amt > 0:
-        summary_bullets.append(f"• Marketing Services: ₹{mktg_total_amt:.2f} (Basic: ₹{mktg_net_amt:.2f} + GST: ₹{mktg_tax_amt:.2f})")
+    if is_auction_order:
+        dep_applied_val = round_curr(getattr(order, 'deposit_applied', 0.0) or 0.0)
+        bal_paid_val = round_curr(max(0.0, grand_total - dep_applied_val))
+        summary_bullets = [
+            f"• Product ({first_prod_label}): ₹{total_prod_gross:.2f} (Taxable: ₹{total_prod_net:.2f} + GST: ₹{total_prod_tax:.2f})",
+            f"• Total Payable (incl. GST): ₹{grand_total:.2f}",
+            f"• Deposit Applied: - ₹{dep_applied_val:.2f}",
+            f"• Balance Paid: ₹{bal_paid_val:.2f}",
+        ]
+    else:
+        summary_bullets = [
+            f"• Product ({first_prod_label}): ₹{total_prod_gross:.2f} (Basic: ₹{total_prod_net:.2f} + GST: ₹{total_prod_tax:.2f})",
+            f"• Marketplace Fees: ₹{mkt_total_amt:.2f} (Basic: ₹{mkt_net_amt:.2f} + GST: ₹{mkt_tax_amt:.2f})",
+            f"• Shipping Services: ₹{ship_total_amt:.2f} (Basic: ₹{ship_net_amt:.2f} + GST: ₹{ship_tax_amt:.2f})",
+        ]
+        if mktg_total_amt > 0:
+            summary_bullets.append(f"• Marketing Services: ₹{mktg_total_amt:.2f} (Basic: ₹{mktg_net_amt:.2f} + GST: ₹{mktg_tax_amt:.2f})")
 
     summary_left_html = "<b>GST-Exclusive Component Summary Breakdown:</b><br/>" + "<br/>".join(summary_bullets)
 
@@ -907,6 +988,99 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
     doc.build(story)
     buffer.seek(0)
     return buffer
+
+
+def generate_forfeiture_receipt_pdf(receipt) -> io.BytesIO:
+    """
+    Generates an official Auction Deposit Forfeiture Receipt PDF.
+    Records the forfeiture of a previously received registration deposit upon winner default
+    (never represents forfeiture as a new payment or a GST sales invoice).
+    """
+    import html as _html
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        leftMargin=32,
+        rightMargin=32,
+        topMargin=32,
+        bottomMargin=32,
+    )
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "ForfTitle", parent=styles["Normal"], fontName=FONT_BOLD, fontSize=15, leading=18, alignment=1, textColor=colors.HexColor("#991B1B")
+    )
+    sub_style = ParagraphStyle(
+        "ForfSub", parent=styles["Normal"], fontName=FONT_NORMAL, fontSize=8.5, leading=11, alignment=1, textColor=colors.HexColor("#475569")
+    )
+    lbl_style = ParagraphStyle(
+        "ForfLbl", parent=styles["Normal"], fontName=FONT_BOLD, fontSize=8.5, leading=11, textColor=colors.HexColor("#334155")
+    )
+    val_style = ParagraphStyle(
+        "ForfVal", parent=styles["Normal"], fontName=FONT_NORMAL, fontSize=8.5, leading=11, textColor=colors.HexColor("#0F172A")
+    )
+    note_style = ParagraphStyle(
+        "ForfNote", parent=styles["Normal"], fontName=FONT_NORMAL, fontSize=7.5, leading=10, textColor=colors.HexColor("#64748B")
+    )
+
+    def _fmt_dt(dt_val) -> str:
+        if not dt_val:
+            return "N/A"
+        try:
+            return dt_val.strftime("%d %b %Y, %I:%M %p UTC")
+        except Exception:
+            return str(dt_val)
+
+    rows = [
+        ("Document Number", str(getattr(receipt, "receipt_number", ""))),
+        ("Forfeiture Status", str(getattr(receipt, "forfeiture_status", "FORFEITED"))),
+        ("Auction ID", str(getattr(receipt, "auction_id", ""))),
+        ("Auction Title", str(getattr(receipt, "auction_title", None) or "N/A")),
+        ("Winner / Bidder", str(getattr(receipt, "winner_name", None) or "N/A")),
+        ("Bidder Identifier / GSTIN", str(getattr(receipt, "winner_identifier", None) or "N/A")),
+        ("Original Deposit Transaction Ref", str(getattr(receipt, "deposit_transaction_id", None) or "N/A")),
+        ("Original Deposit Payment Date", _fmt_dt(getattr(receipt, "deposit_payment_date", None))),
+        ("Original Deposit Amount Received", f"INR {float(getattr(receipt, 'deposit_amount_received', 0) or 0):,.2f}"),
+        ("Outstanding Balance Not Paid", f"INR {float(getattr(receipt, 'outstanding_balance_unpaid', 0) or 0):,.2f}"),
+        ("Balance Payment Deadline", _fmt_dt(getattr(receipt, "balance_payment_deadline", None))),
+        ("Actual Default Date", _fmt_dt(getattr(receipt, "defaulted_at", None))),
+        ("Amount Forfeited", f"INR {float(getattr(receipt, 'forfeited_amount', 0) or 0):,.2f}"),
+    ]
+
+    table_data = [
+        [Paragraph(_html.escape(k), lbl_style), Paragraph(_html.escape(v), val_style)]
+        for k, v in rows
+    ]
+    tbl = Table(table_data, colWidths=[195, 330])
+    tbl.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), 0.9, colors.HexColor("#991B1B")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#E2E8F0")),
+        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#FEF2F2")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+    ]))
+
+    story = [
+        Paragraph("AUCTION DEPOSIT FORFEITURE RECEIPT", title_style),
+        Spacer(1, 4),
+        Paragraph("Official Confirmation of Deposit Forfeiture upon Winner Payment Default", sub_style),
+        Spacer(1, 14),
+        tbl,
+        Spacer(1, 14),
+        Paragraph(
+            "Note: This document records the forfeiture of the registration deposit previously received under the "
+            "referenced original deposit transaction. It is not a new payment receipt and is not a GST sales invoice.",
+            note_style,
+        ),
+    ]
+    doc.build(story)
+    buffer.seek(0)
+    return buffer
+
 
 
 def generate_dealer_settlement_pdf(settlement, dealer, items, marketplace_sac="998314", logistics_sac="996812"):
@@ -1266,6 +1440,98 @@ def generate_dealer_settlement_pdf(settlement, dealer, items, marketplace_sac="9
     doc.build(story)
     buffer.seek(0)
     return buffer
+
+def generate_forfeiture_receipt_pdf(receipt) -> io.BytesIO:
+    """
+    Generates an official Auction Deposit Forfeiture Receipt PDF.
+    Records the forfeiture of a previously received registration deposit upon winner default
+    (never represents forfeiture as a new payment or a GST sales invoice).
+    """
+    import html as _html
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        leftMargin=32,
+        rightMargin=32,
+        topMargin=32,
+        bottomMargin=32,
+    )
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "ForfTitle", parent=styles["Normal"], fontName=FONT_BOLD, fontSize=15, leading=18, alignment=1, textColor=colors.HexColor("#991B1B")
+    )
+    sub_style = ParagraphStyle(
+        "ForfSub", parent=styles["Normal"], fontName=FONT_NORMAL, fontSize=8.5, leading=11, alignment=1, textColor=colors.HexColor("#475569")
+    )
+    lbl_style = ParagraphStyle(
+        "ForfLbl", parent=styles["Normal"], fontName=FONT_BOLD, fontSize=8.5, leading=11, textColor=colors.HexColor("#334155")
+    )
+    val_style = ParagraphStyle(
+        "ForfVal", parent=styles["Normal"], fontName=FONT_NORMAL, fontSize=8.5, leading=11, textColor=colors.HexColor("#0F172A")
+    )
+    note_style = ParagraphStyle(
+        "ForfNote", parent=styles["Normal"], fontName=FONT_NORMAL, fontSize=7.5, leading=10, textColor=colors.HexColor("#64748B")
+    )
+
+    def _fmt_dt(dt_val) -> str:
+        if not dt_val:
+            return "N/A"
+        try:
+            return dt_val.strftime("%d %b %Y, %I:%M %p UTC")
+        except Exception:
+            return str(dt_val)
+
+    rows = [
+        ("Document Number", str(getattr(receipt, "receipt_number", ""))),
+        ("Forfeiture Status", str(getattr(receipt, "forfeiture_status", "FORFEITED"))),
+        ("Auction ID", str(getattr(receipt, "auction_id", ""))),
+        ("Auction Title", str(getattr(receipt, "auction_title", None) or "N/A")),
+        ("Winner / Bidder", str(getattr(receipt, "winner_name", None) or "N/A")),
+        ("Bidder Identifier / GSTIN", str(getattr(receipt, "winner_identifier", None) or "N/A")),
+        ("Original Deposit Transaction Ref", str(getattr(receipt, "deposit_transaction_id", None) or "N/A")),
+        ("Original Deposit Payment Date", _fmt_dt(getattr(receipt, "deposit_payment_date", None))),
+        ("Original Deposit Amount Received", f"INR {float(getattr(receipt, 'deposit_amount_received', 0) or 0):,.2f}"),
+        ("Outstanding Balance Not Paid", f"INR {float(getattr(receipt, 'outstanding_balance_unpaid', 0) or 0):,.2f}"),
+        ("Balance Payment Deadline", _fmt_dt(getattr(receipt, "balance_payment_deadline", None))),
+        ("Actual Default Date", _fmt_dt(getattr(receipt, "defaulted_at", None))),
+        ("Amount Forfeited", f"INR {float(getattr(receipt, 'forfeited_amount', 0) or 0):,.2f}"),
+    ]
+
+    table_data = [
+        [Paragraph(_html.escape(k), lbl_style), Paragraph(_html.escape(v), val_style)]
+        for k, v in rows
+    ]
+    tbl = Table(table_data, colWidths=[195, 330])
+    tbl.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), 0.9, colors.HexColor("#991B1B")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#E2E8F0")),
+        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#FEF2F2")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+    ]))
+
+    story = [
+        Paragraph("AUCTION DEPOSIT FORFEITURE RECEIPT", title_style),
+        Spacer(1, 4),
+        Paragraph("Official Confirmation of Deposit Forfeiture upon Winner Payment Default", sub_style),
+        Spacer(1, 14),
+        tbl,
+        Spacer(1, 14),
+        Paragraph(
+            "Note: This document records the forfeiture of the registration deposit previously received under the "
+            "referenced original deposit transaction. It is not a new payment receipt and is not a GST sales invoice.",
+            note_style,
+        ),
+    ]
+    doc.build(story)
+    buffer.seek(0)
+    return buffer
+
 
 
 def generate_dealer_fee_invoice_pdf(
@@ -1832,4 +2098,97 @@ def generate_dealer_fee_invoice_pdf(
     doc.build(story)
     buffer.seek(0)
     return buffer
+
+
+def generate_forfeiture_receipt_pdf(receipt) -> io.BytesIO:
+    """
+    Generates an official Auction Deposit Forfeiture Receipt PDF.
+    Records the forfeiture of a previously received registration deposit upon winner default
+    (never represents forfeiture as a new payment or a GST sales invoice).
+    """
+    import html as _html
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        leftMargin=32,
+        rightMargin=32,
+        topMargin=32,
+        bottomMargin=32,
+    )
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "ForfTitle", parent=styles["Normal"], fontName=FONT_BOLD, fontSize=15, leading=18, alignment=1, textColor=colors.HexColor("#991B1B")
+    )
+    sub_style = ParagraphStyle(
+        "ForfSub", parent=styles["Normal"], fontName=FONT_NORMAL, fontSize=8.5, leading=11, alignment=1, textColor=colors.HexColor("#475569")
+    )
+    lbl_style = ParagraphStyle(
+        "ForfLbl", parent=styles["Normal"], fontName=FONT_BOLD, fontSize=8.5, leading=11, textColor=colors.HexColor("#334155")
+    )
+    val_style = ParagraphStyle(
+        "ForfVal", parent=styles["Normal"], fontName=FONT_NORMAL, fontSize=8.5, leading=11, textColor=colors.HexColor("#0F172A")
+    )
+    note_style = ParagraphStyle(
+        "ForfNote", parent=styles["Normal"], fontName=FONT_NORMAL, fontSize=7.5, leading=10, textColor=colors.HexColor("#64748B")
+    )
+
+    def _fmt_dt(dt_val) -> str:
+        if not dt_val:
+            return "N/A"
+        try:
+            return dt_val.strftime("%d %b %Y, %I:%M %p UTC")
+        except Exception:
+            return str(dt_val)
+
+    rows = [
+        ("Document Number", str(getattr(receipt, "receipt_number", ""))),
+        ("Forfeiture Status", str(getattr(receipt, "forfeiture_status", "FORFEITED"))),
+        ("Auction ID", str(getattr(receipt, "auction_id", ""))),
+        ("Auction Title", str(getattr(receipt, "auction_title", None) or "N/A")),
+        ("Winner / Bidder", str(getattr(receipt, "winner_name", None) or "N/A")),
+        ("Bidder Identifier / GSTIN", str(getattr(receipt, "winner_identifier", None) or "N/A")),
+        ("Original Deposit Transaction Ref", str(getattr(receipt, "deposit_transaction_id", None) or "N/A")),
+        ("Original Deposit Payment Date", _fmt_dt(getattr(receipt, "deposit_payment_date", None))),
+        ("Original Deposit Amount Received", f"INR {float(getattr(receipt, 'deposit_amount_received', 0) or 0):,.2f}"),
+        ("Outstanding Balance Not Paid", f"INR {float(getattr(receipt, 'outstanding_balance_unpaid', 0) or 0):,.2f}"),
+        ("Balance Payment Deadline", _fmt_dt(getattr(receipt, "balance_payment_deadline", None))),
+        ("Actual Default Date", _fmt_dt(getattr(receipt, "defaulted_at", None))),
+        ("Amount Forfeited", f"INR {float(getattr(receipt, 'forfeited_amount', 0) or 0):,.2f}"),
+    ]
+
+    table_data = [
+        [Paragraph(_html.escape(k), lbl_style), Paragraph(_html.escape(v), val_style)]
+        for k, v in rows
+    ]
+    tbl = Table(table_data, colWidths=[195, 330])
+    tbl.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), 0.9, colors.HexColor("#991B1B")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#E2E8F0")),
+        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#FEF2F2")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+    ]))
+
+    story = [
+        Paragraph("AUCTION DEPOSIT FORFEITURE RECEIPT", title_style),
+        Spacer(1, 4),
+        Paragraph("Official Confirmation of Deposit Forfeiture upon Winner Payment Default", sub_style),
+        Spacer(1, 14),
+        tbl,
+        Spacer(1, 14),
+        Paragraph(
+            "Note: This document records the forfeiture of the registration deposit previously received under the "
+            "referenced original deposit transaction. It is not a new payment receipt and is not a GST sales invoice.",
+            note_style,
+        ),
+    ]
+    doc.build(story)
+    buffer.seek(0)
+    return buffer
+
 

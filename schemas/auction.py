@@ -184,6 +184,11 @@ class AuctionListItemResponse(BaseModel):
     my_winning_qty: Optional[int] = None
     my_winning_bid_amount: Optional[float] = None
     my_winner_payment_status: Optional[str] = None
+    my_balance_payable: Optional[float] = None
+    my_balance_payment_deadline: Optional[datetime] = None
+    my_is_defaulted: Optional[bool] = None
+    my_total_payable: Optional[float] = None
+    my_deposit_applied: Optional[float] = None
     my_winner_id: Optional[UUID] = None
     my_order_id: Optional[int] = None
     created_at: datetime
@@ -372,7 +377,18 @@ class MyBidAllocationResponse(BaseModel):
     winner_id: Optional[UUID] = None
     balance_payment_deadline: Optional[datetime] = None
     total_payable: Optional[float] = None
+    taxable_amount: Optional[float] = None
+    gst_rate: Optional[float] = None
+    gst_amount: Optional[float] = None
+    cgst_rate: Optional[float] = None
+    sgst_rate: Optional[float] = None
+    igst_rate: Optional[float] = None
+    cgst_amount: Optional[float] = None
+    sgst_amount: Optional[float] = None
+    igst_amount: Optional[float] = None
+    is_inter_state: Optional[bool] = None
     balance_payable: Optional[float] = None
+    balance_paid: Optional[float] = None
     deposit_applied: Optional[float] = None
     deposit_refund_status: Optional[str] = None
     winner_payment_status: Optional[str] = None
@@ -382,6 +398,9 @@ class MyBidAllocationResponse(BaseModel):
     deposit_status: Optional[str] = None
     order_number: Optional[str] = None
     invoice_number: Optional[str] = None
+    invoice_status: Optional[str] = None
+    forfeiture_receipt_number: Optional[str] = None
+    forfeiture_status: Optional[str] = None
     outcome_status: Optional[str] = None
 
 

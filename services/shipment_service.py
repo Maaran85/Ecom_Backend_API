@@ -315,6 +315,11 @@ class ShipmentService:
             if target_status == ShipmentStatus.DELIVERED.value and not order.delivered_at:
                 order.delivered_at = now_utc
 
+            # Trigger auction GST invoice generation strictly once when seller marks order PACKED
+            if getattr(order, "is_auction_order", False) and target_status == ShipmentStatus.PACKED.value:
+                from services.auction_service import AuctionService
+                await AuctionService.ensure_auction_order_invoice(db, order)
+
             for item in order.items:
                 item.status = mapped_item_status
                 if shipment.courier_name:
