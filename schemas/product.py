@@ -158,6 +158,7 @@ class ProductUpdate(BaseModel):
     tax_perc: Optional[float] = None
     tax_price: Optional[float] = None
     discount_percentage: Optional[int] = None
+    campaign_name: Optional[str] = None
     stock: Optional[int] = None
     category_id: Optional[int] = None
     subcategory_id: Optional[int] = None

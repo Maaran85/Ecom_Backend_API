@@ -784,13 +784,14 @@ async def dealer_register(data: DealerSelfRegistration, db: AsyncSession = Depen
     user.password_hash = get_password_hash(data.password)
     user.is_active = True
     
-    # Create Dealer
+    # Create Dealer (inherit partner_id from user if set)
     dealer = DealerModel(
         user_id=user.id,
         business_name=data.business_name,
         business_address=data.business_address,
         gst_number=data.gst_number,
         pan_number=data.pan_number,
+        partner_id=getattr(user, "partner_id", None),
         is_active=False,
         profile_status='draft',
         access_status='pending'

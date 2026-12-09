@@ -17,8 +17,15 @@ from schemas.rider import Rider as RiderSchema
 from sqlalchemy.orm import selectinload
 from pydantic import BaseModel, ConfigDict
 from datetime import datetime, timezone
-from models.flash_sale import FlashSale
-from schemas.flash_sale import FlashSaleCreate, FlashSale as FlashSaleSchema
+from models.flash_sale import FlashSale, CampaignParticipation
+from schemas.flash_sale import (
+    FlashSaleCreate,
+    FlashSale as FlashSaleSchema,
+    DealerCampaignResponse,
+    DealerParticipationJoin,
+    DealerParticipationUpdate,
+    compute_campaign_status,
+)
 from schemas.logistics import LogisticsPartner as LogisticsPartnerSchema
 from models.logistics_partner import LogisticsPartner
 from models.dealer_logistics import dealer_logistics_mapping
@@ -210,116 +217,290 @@ async def get_current_dealer(user: User, db: AsyncSession) -> Dealer:
 # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # Dealer Discount Schedules (Flash Sales scoped to the dealer)
 # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-class DealerDiscountCreate(BaseModel):
-    name: str
-    discount_percentage: float
-    start_time: datetime
-    end_time: datetime
-    product_ids: list[UUID] = []
-
-@router.get("/discounts", response_model=list[FlashSaleSchema])
-async def get_dealer_discounts(
-    current_user: User = Depends(get_current_active_user),
-    db: AsyncSession = Depends(get_db)
-):
-    """Get all discount schedules for current dealer."""
-    # Resolve dealer
-    dealer = await get_current_dealer(current_user, db)
-    if not dealer:
-        raise HTTPException(status_code=404, detail="Dealer profile not found")
-
-    result = await db.execute(
-        select(FlashSale).where(FlashSale.dealer_id == dealer.id).order_by(FlashSale.created_at.desc())
-    )
-    return result.scalars().all()
-
-
-@router.post("/discounts", response_model=FlashSaleSchema, status_code=status.HTTP_201_CREATED)
-async def create_dealer_discount(
-    payload: DealerDiscountCreate,
-    current_user: User = Depends(get_current_active_user),
-    db: AsyncSession = Depends(get_db)
-):
-    """Create a discount schedule for current dealer."""
-    dealer = await get_current_dealer(current_user, db)
-    if not dealer:
-        raise HTTPException(status_code=404, detail="Dealer profile not found")
-
-    if payload.end_time <= payload.start_time:
-        raise HTTPException(status_code=400, detail="end_time must be after start_time")
-
-    sale = FlashSale(
-        name=payload.name,
-        discount_percentage=payload.discount_percentage,
-        start_time=payload.start_time,
-        end_time=payload.end_time,
-        product_ids=payload.product_ids,
-        dealer_id=dealer.id,
-        is_active=True,
-    )
-    db.add(sale)
-    await db.commit()
-    await db.refresh(sale)
-    return sale
+def _serialize_dealer_campaign(sale: FlashSale, part: Optional[CampaignParticipation]) -> dict:
+    camp_status = compute_campaign_status(sale)
+    is_part = bool(part and part.status == "ACTIVE")
+    pids = list(part.product_ids or []) if (part and part.status == "ACTIVE") else []
+    return {
+        "id": sale.id,
+        "name": sale.name,
+        "description": sale.description,
+        "start_time": sale.start_time,
+        "end_time": sale.end_time,
+        "status": camp_status,
+        "is_active": sale.is_active,
+        "is_participating": is_part,
+        "participation_id": part.id if part else None,
+        "participation_status": part.status if part else None,
+        "discount_percentage": part.discount_percentage if is_part else None,
+        "product_ids": pids,
+        "products_count": len(pids),
+        "joined_at": part.joined_at if is_part else None,
+        "created_at": sale.created_at,
+    }
 
 
-@router.delete("/discounts/{discount_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_dealer_discount(
-    discount_id: int,
-    current_user: User = Depends(get_current_active_user),
-    db: AsyncSession = Depends(get_db)
-):
-    """Delete a dealer's own discount schedule."""
-    dealer = await get_current_dealer(current_user, db)
-    if not dealer:
-        raise HTTPException(status_code=404, detail="Dealer profile not found")
-
-    result = await db.execute(
-        select(FlashSale).where(FlashSale.id == discount_id, FlashSale.dealer_id == dealer.id)
-    )
-    sale = result.scalar_one_or_none()
-    if not sale:
-        raise HTTPException(status_code=404, detail="Discount not found or not owned by you")
-
-    await db.delete(sale)
-    await db.commit()
+def _assert_dealer_campaign_eligibility(sale: FlashSale, dealer: Dealer) -> None:
+    """All approved/active dealers can discover and join published campaigns regardless of partner_id."""
     return None
 
 
-@router.put("/discounts/{discount_id}", response_model=FlashSaleSchema)
-async def update_dealer_discount(
-    discount_id: int,
-    payload: DealerDiscountCreate,
+async def _validate_dealer_product_ids(db: AsyncSession, dealer_id: UUID, product_ids: list[UUID]) -> list[str]:
+    if not product_ids:
+        return []
+    res = await db.execute(
+        select(Product.id).where(
+            Product.id.in_(product_ids),
+            Product.dealer_id == dealer_id,
+            Product.is_deleted == False,
+        )
+    )
+    owned_ids = {str(pid) for pid in res.scalars().all()}
+    requested = [str(pid) for pid in product_ids]
+    invalid = [pid for pid in requested if pid not in owned_ids]
+    if invalid:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="One or more selected products do not belong to your dealer catalog",
+        )
+    # Deduplicate preserving order
+    return list(dict.fromkeys(requested))
+
+
+@router.get("/discounts", response_model=list[DealerCampaignResponse])
+async def get_dealer_discounts(
+    filter: Optional[str] = None,
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Update a dealer's own discount schedule."""
+    """Browse Partner Admin campaigns and the current dealer's own participation."""
     dealer = await get_current_dealer(current_user, db)
     if not dealer:
         raise HTTPException(status_code=404, detail="Dealer profile not found")
 
-    result = await db.execute(
-        select(FlashSale).where(FlashSale.id == discount_id, FlashSale.dealer_id == dealer.id)
+    sales_res = await db.execute(
+        select(FlashSale)
+        .where(FlashSale.status != "DRAFT")
+        .order_by(FlashSale.created_at.desc())
     )
-    sale = result.scalar_one_or_none()
+    sales = sales_res.scalars().all()
+
+    sale_ids = [s.id for s in sales]
+    part_map: dict[int, CampaignParticipation] = {}
+    if sale_ids:
+        part_res = await db.execute(
+            select(CampaignParticipation).where(
+                CampaignParticipation.campaign_id.in_(sale_ids),
+                CampaignParticipation.dealer_id == dealer.id,
+            )
+        )
+        for p in part_res.scalars().all():
+            part_map[p.campaign_id] = p
+
+    items = [_serialize_dealer_campaign(s, part_map.get(s.id)) for s in sales]
+
+    if filter and filter.lower() != "all":
+        f = filter.lower()
+        if f == "available":
+            items = [i for i in items if not i["is_participating"] and i["status"] in ("SCHEDULED", "ACTIVE")]
+        elif f == "participating":
+            items = [i for i in items if i["is_participating"]]
+        elif f in ("scheduled", "active", "expired", "cancelled"):
+            items = [i for i in items if i["status"] == f.upper()]
+
+    return items
+
+
+@router.get("/discounts/{campaign_id}", response_model=DealerCampaignResponse)
+async def get_dealer_discount_detail(
+    campaign_id: int,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Get a single campaign and the current dealer's own participation."""
+    dealer = await get_current_dealer(current_user, db)
+    if not dealer:
+        raise HTTPException(status_code=404, detail="Dealer profile not found")
+
+    res = await db.execute(
+        select(FlashSale).where(FlashSale.id == campaign_id, FlashSale.status != "DRAFT")
+    )
+    sale = res.scalar_one_or_none()
     if not sale:
-        raise HTTPException(status_code=404, detail="Discount not found or not owned by you")
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    _assert_dealer_campaign_eligibility(sale, dealer)
 
-    if payload.end_time <= payload.start_time:
-        raise HTTPException(status_code=400, detail="end_time must be after start_time")
+    part_res = await db.execute(
+        select(CampaignParticipation).where(
+            CampaignParticipation.campaign_id == campaign_id,
+            CampaignParticipation.dealer_id == dealer.id,
+        )
+    )
+    part = part_res.scalar_one_or_none()
+    return _serialize_dealer_campaign(sale, part)
 
-    sale.name = payload.name
-    sale.discount_percentage = payload.discount_percentage
-    sale.start_time = payload.start_time
-    sale.end_time = payload.end_time
-    sale.product_ids = payload.product_ids
-    
-    from sqlalchemy.orm.attributes import flag_modified
-    flag_modified(sale, "product_ids")
-    
+
+@router.post("/discounts", status_code=status.HTTP_403_FORBIDDEN)
+async def create_dealer_discount(
+    current_user: User = Depends(get_current_active_user),
+):
+    """Dealers cannot create campaigns; campaigns are centrally managed by Partner Admin."""
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Dealers cannot create discount campaigns. Join an available campaign created by Partner Admin.",
+    )
+
+
+@router.post("/discounts/{campaign_id}/join", response_model=DealerCampaignResponse, status_code=status.HTTP_201_CREATED)
+async def join_campaign(
+    campaign_id: int,
+    payload: DealerParticipationJoin,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Join an eligible Partner Admin campaign with the dealer's independent discount %."""
+    dealer = await get_current_dealer(current_user, db)
+    if not dealer:
+        raise HTTPException(status_code=404, detail="Dealer profile not found")
+
+    res = await db.execute(select(FlashSale).where(FlashSale.id == campaign_id))
+    sale = res.scalar_one_or_none()
+    if not sale or (sale.status or "").upper() == "DRAFT":
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    _assert_dealer_campaign_eligibility(sale, dealer)
+
+    camp_status = compute_campaign_status(sale)
+    if camp_status not in ("SCHEDULED", "ACTIVE"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot join a {camp_status.lower()} campaign",
+        )
+
+    validated_pids = await _validate_dealer_product_ids(db, dealer.id, payload.product_ids)
+
+    existing_res = await db.execute(
+        select(CampaignParticipation).where(
+            CampaignParticipation.campaign_id == campaign_id,
+            CampaignParticipation.dealer_id == dealer.id,
+        )
+    )
+    existing = existing_res.scalar_one_or_none()
+    if existing:
+        if existing.status == "ACTIVE":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="You are already participating in this campaign",
+            )
+        # Re-activate previously withdrawn participation
+        existing.discount_percentage = payload.discount_percentage
+        existing.product_ids = validated_pids
+        existing.status = "ACTIVE"
+        from sqlalchemy.orm.attributes import flag_modified
+        flag_modified(existing, "product_ids")
+        part = existing
+    else:
+        part = CampaignParticipation(
+            campaign_id=campaign_id,
+            dealer_id=dealer.id,
+            discount_percentage=payload.discount_percentage,
+            product_ids=validated_pids,
+            status="ACTIVE",
+        )
+        db.add(part)
+
     await db.commit()
-    await db.refresh(sale)
-    return sale
+    await db.refresh(part)
+    return _serialize_dealer_campaign(sale, part)
+
+
+@router.put("/discounts/{campaign_id}/participation", response_model=DealerCampaignResponse)
+@router.put("/discounts/{campaign_id}", response_model=DealerCampaignResponse)
+async def update_dealer_participation(
+    campaign_id: int,
+    payload: DealerParticipationUpdate,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Update the current dealer's own discount % or eligible products for a campaign."""
+    dealer = await get_current_dealer(current_user, db)
+    if not dealer:
+        raise HTTPException(status_code=404, detail="Dealer profile not found")
+
+    res = await db.execute(select(FlashSale).where(FlashSale.id == campaign_id))
+    sale = res.scalar_one_or_none()
+    if not sale or (sale.status or "").upper() == "DRAFT":
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    _assert_dealer_campaign_eligibility(sale, dealer)
+
+    camp_status = compute_campaign_status(sale)
+    if camp_status not in ("SCHEDULED", "ACTIVE"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot modify participation for a {camp_status.lower()} campaign",
+        )
+
+    part_res = await db.execute(
+        select(CampaignParticipation).where(
+            CampaignParticipation.campaign_id == campaign_id,
+            CampaignParticipation.dealer_id == dealer.id,
+            CampaignParticipation.status == "ACTIVE",
+        )
+    )
+    part = part_res.scalar_one_or_none()
+    if not part:
+        raise HTTPException(status_code=404, detail="You have not joined this campaign")
+
+    if payload.discount_percentage is not None:
+        part.discount_percentage = payload.discount_percentage
+    if payload.product_ids is not None:
+        part.product_ids = await _validate_dealer_product_ids(db, dealer.id, payload.product_ids)
+        from sqlalchemy.orm.attributes import flag_modified
+        flag_modified(part, "product_ids")
+
+    await db.commit()
+    await db.refresh(part)
+    return _serialize_dealer_campaign(sale, part)
+
+
+@router.delete("/discounts/{campaign_id}/leave", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/discounts/{campaign_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def leave_campaign(
+    campaign_id: int,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Withdraw the current dealer from a scheduled or active campaign (preserves historical record)."""
+    dealer = await get_current_dealer(current_user, db)
+    if not dealer:
+        raise HTTPException(status_code=404, detail="Dealer profile not found")
+
+    res = await db.execute(select(FlashSale).where(FlashSale.id == campaign_id))
+    sale = res.scalar_one_or_none()
+    if not sale:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    _assert_dealer_campaign_eligibility(sale, dealer)
+
+    camp_status = compute_campaign_status(sale)
+    if camp_status == "EXPIRED":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot leave an expired campaign",
+        )
+
+    part_res = await db.execute(
+        select(CampaignParticipation).where(
+            CampaignParticipation.campaign_id == campaign_id,
+            CampaignParticipation.dealer_id == dealer.id,
+            CampaignParticipation.status == "ACTIVE",
+        )
+    )
+    part = part_res.scalar_one_or_none()
+    if not part:
+        raise HTTPException(status_code=404, detail="Active participation not found")
+
+    part.status = "WITHDRAWN"
+    await db.commit()
+    return None
 
 class DealerPaginatedOrders(BaseModel):
     items: List[DealerOrderResponse]
@@ -2939,12 +3120,13 @@ async def register_as_dealer(
             detail="User is already registered as a dealer"
         )
     
-    # Create dealer profile
+    # Create dealer profile (inherit partner_id from current_user if set)
     dealer = Dealer(
         user_id=current_user.id,
         business_name=dealer_data.business_name,
         business_address=dealer_data.business_address,
         gst_number=dealer_data.gst_number,
+        partner_id=getattr(current_user, "partner_id", None),
         is_approved=False  # Requires admin approval
     )
     

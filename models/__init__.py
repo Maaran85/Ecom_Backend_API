@@ -11,7 +11,7 @@ from .review import Review, ReviewVote
 from .wishlist import WishlistItem
 from .consent import ConsentLog
 from .coupon import Coupon, CouponUsage, DiscountType
-from .flash_sale import FlashSale
+from .flash_sale import FlashSale, CampaignParticipation
 from .bulk_discount import BulkDiscount
 from .payment import Payment, PaymentWebhook, PaymentMethod, PaymentStatus
 from .order_return import OrderReturn, ReturnStatus
@@ -67,7 +67,7 @@ __all__ = [
     "Review", "ReviewVote",
     "WishlistItem", "ConsentLog",
     "Coupon", "CouponUsage", "DiscountType",
-    "FlashSale",
+    "FlashSale", "CampaignParticipation",
     "BulkDiscount",
     "Payment", "PaymentWebhook", "PaymentMethod", "PaymentStatus",
     "OrderReturn", "ReturnStatus",

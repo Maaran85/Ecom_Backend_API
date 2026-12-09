@@ -882,6 +882,12 @@ async def approve_dealer(
     dealer.access_status = 'active'
     dealer.profile_status = 'completed'
 
+    # Ensure partner_id consistency between dealer and primary user
+    if dealer.partner_id is None and getattr(current_user, "partner_id", None) is not None:
+        dealer.partner_id = current_user.partner_id
+    if dealer.user and dealer.user.partner_id != dealer.partner_id:
+        dealer.user.partner_id = dealer.partner_id
+
     # Auto-create Default Hub if none exists
     from models.hub import DeliveryHub
     hub_res = await db.execute(select(DeliveryHub).where(DeliveryHub.dealer_id == dealer.id))
@@ -1087,6 +1093,15 @@ async def create_dealer(
         res_phone = await db.execute(select(User).where(User.phone == dealer_in.business_phone))
         if res_phone.scalar_one_or_none(): raise HTTPException(status_code=400, detail="Phone number already exists")
 
+    resolved_partner_id = dealer_in.partner_id
+    if getattr(current_user, "partner_id", None) is not None:
+        if resolved_partner_id is not None and resolved_partner_id != current_user.partner_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot create a dealer for another partner",
+            )
+        resolved_partner_id = current_user.partner_id
+
     try:
         db_user = User(
             email=dealer_in.email,
@@ -1094,6 +1109,7 @@ async def create_dealer(
             full_name=dealer_in.full_name,
             phone=dealer_in.business_phone,
             role=UserRole.DEALER,
+            partner_id=resolved_partner_id,
             is_active=True
         )
         db.add(db_user)
@@ -1126,7 +1142,7 @@ async def create_dealer(
             aadhaar_number=dealer_in.aadhaar_number,
             country_id=dealer_in.country_id,
             state_id=resolved_state_id,
-            partner_id=dealer_in.partner_id,
+            partner_id=resolved_partner_id,
             city=dealer_in.city,
             pincode=dealer_in.pincode,
             lat_long=dealer_in.lat_long,
@@ -1246,9 +1262,20 @@ async def update_dealer_profile(
                 clean_updates["state_id"] = resolved_st_id
 
     try:
+        if "partner_id" in clean_updates:
+            if getattr(current_user, "partner_id", None) is not None and clean_updates["partner_id"] != current_user.partner_id:
+                raise HTTPException(status_code=403, detail="Cannot reassign dealer to another partner")
         for field, value in clean_updates.items():
             if hasattr(dealer, field):
                 setattr(dealer, field, value)
+        if "partner_id" in clean_updates:
+            await db.refresh(dealer, attribute_names=["user"])
+            if dealer.user:
+                dealer.user.partner_id = dealer.partner_id
+            from sqlalchemy import update as sql_update
+            await db.execute(
+                sql_update(User).where(User.dealer_id == dealer.id).values(partner_id=dealer.partner_id)
+            )
         await db.commit()
         return {"message": "Dealer profile synchronized successfully"}
     except HTTPException:

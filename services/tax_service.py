@@ -271,6 +271,60 @@ class TaxService:
                 rate = tc.igst_rate if (tc.igst_rate is not None and tc.igst_rate > 0) else ((tc.cgst_rate or 0.0) + (tc.sgst_rate or 0.0))
                 tax_map[tc.id] = float(rate)
 
+        # Fetch active campaign participations for all dealers in this product batch
+        dealer_ids = set()
+        for p in prod_list:
+            if not p:
+                continue
+            if getattr(p, "dealer_id", None):
+                dealer_ids.add(p.dealer_id)
+            children = p.__dict__.get("children")
+            if children and isinstance(children, list):
+                for c in children:
+                    if getattr(c, "dealer_id", None):
+                        dealer_ids.add(c.dealer_id)
+
+        dealer_campaigns_map: dict = {}
+        if dealer_ids:
+            from datetime import datetime, timezone
+            from models.flash_sale import FlashSale, CampaignParticipation
+            now_utc = datetime.now(timezone.utc)
+            camp_res = await db.execute(
+                select(
+                    CampaignParticipation.dealer_id,
+                    CampaignParticipation.discount_percentage,
+                    CampaignParticipation.product_ids,
+                    FlashSale.name,
+                )
+                .join(FlashSale, CampaignParticipation.campaign_id == FlashSale.id)
+                .where(
+                    CampaignParticipation.dealer_id.in_(list(dealer_ids)),
+                    CampaignParticipation.status == "ACTIVE",
+                    FlashSale.is_active == True,
+                    FlashSale.status.notin_(["DRAFT", "CANCELLED"]),
+                    FlashSale.start_time <= now_utc,
+                    FlashSale.end_time >= now_utc,
+                )
+            )
+            for d_id, d_pct, d_pids, camp_name in camp_res.all():
+                if d_pct and float(d_pct) > 0 and d_pids:
+                    pid_set = {str(pid) for pid in d_pids}
+                    dealer_campaigns_map.setdefault(d_id, []).append((float(d_pct), pid_set, camp_name))
+
+        def _best_discount_info(base_pct: float, d_id, prod_id, parent_id=None) -> tuple[float, Optional[str]]:
+            best = base_pct
+            winning_camp: Optional[str] = None
+            if not d_id or d_id not in dealer_campaigns_map:
+                return best, winning_camp
+            p_str = str(prod_id) if prod_id is not None else None
+            par_str = str(parent_id) if parent_id is not None else None
+            for camp_pct, pid_set, camp_name in dealer_campaigns_map[d_id]:
+                if (p_str and p_str in pid_set) or (par_str and par_str in pid_set):
+                    if camp_pct > best:
+                        best = camp_pct
+                        winning_camp = camp_name
+            return best, winning_camp
+
         for p in prod_list:
             if not p:
                 continue
@@ -289,7 +343,13 @@ class TaxService:
 
             t_price = round(base * (t_rate / 100.0), 2)
             mrp_val = round(base + t_price, 2)
-            disc_pct = float(p.discount_percentage) if getattr(p, "discount_percentage", None) is not None else 0.0
+            base_disc_pct = float(p.discount_percentage) if getattr(p, "discount_percentage", None) is not None else 0.0
+            disc_pct, winning_camp = _best_discount_info(
+                base_disc_pct,
+                getattr(p, "dealer_id", None),
+                getattr(p, "id", None),
+                getattr(p, "parent_product_id", None),
+            )
             if disc_pct > 0:
                 sp_val = round(mrp_val * (1.0 - (disc_pct / 100.0)), 2)
                 disc_amt = round(mrp_val - sp_val, 2)
@@ -302,6 +362,9 @@ class TaxService:
             set_committed_value(p, "mrp", mrp_val)
             set_committed_value(p, "selling_price", sp_val)
             set_committed_value(p, "discount_price", disc_amt)
+            if disc_pct > base_disc_pct:
+                set_committed_value(p, "discount_percentage", int(round(disc_pct)))
+            setattr(p, "campaign_name", winning_camp)
 
             # Apply recursively to child variants only if already loaded in instance dict (avoids async MissingGreenlet)
             children = p.__dict__.get("children")
@@ -312,7 +375,13 @@ class TaxService:
                     c_tax_rate = tax_map.get(c_tax_cat, t_rate)
                     c_tax_amt = round(c_base * (c_tax_rate / 100.0), 2)
                     c_mrp = round(c_base + c_tax_amt, 2)
-                    c_disc = float(c.discount_percentage) if getattr(c, "discount_percentage", None) is not None else disc_pct
+                    c_base_disc = float(c.discount_percentage) if getattr(c, "discount_percentage", None) is not None else base_disc_pct
+                    c_disc, c_winning_camp = _best_discount_info(
+                        c_base_disc,
+                        getattr(c, "dealer_id", None) or getattr(p, "dealer_id", None),
+                        getattr(c, "id", None),
+                        getattr(c, "parent_product_id", None) or getattr(p, "id", None),
+                    )
                     if c_disc > 0:
                         c_sp = round(c_mrp * (1.0 - (c_disc / 100.0)), 2)
                         c_disc_amt = round(c_mrp - c_sp, 2)
@@ -325,6 +394,9 @@ class TaxService:
                     set_committed_value(c, "mrp", c_mrp)
                     set_committed_value(c, "selling_price", c_sp)
                     set_committed_value(c, "discount_price", c_disc_amt)
+                    if c_disc > c_base_disc:
+                        set_committed_value(c, "discount_percentage", int(round(c_disc)))
+                    setattr(c, "campaign_name", c_winning_camp)
 
         return products
 
