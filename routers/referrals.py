@@ -56,6 +56,8 @@ async def get_my_referral_profile(
     db: AsyncSession = Depends(get_db)
 ):
     """Get or create the referral profile and wallet for the logged-in customer."""
+    if not isinstance(current_user, CustomerUser):
+        raise HTTPException(status_code=403, detail="Customer account required")
     customer_id = int(current_user.id)
 
     # Check existing profile
