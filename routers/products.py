@@ -2254,8 +2254,14 @@ async def estimate_product_payout(
     dealer_price = float(payload.dealer_price)
     tax_perc = float(payload.tax_perc if payload.tax_perc is not None else 12.0)
     
-    # Calculate base selling price
-    if payload.selling_price is not None and float(payload.selling_price) > 0:
+    # Calculate base selling price (excl. tax).
+    # Prioritize explicit discount_percentage when provided so high discounts
+    # (where tax-inclusive selling_price <= dealer_price) are not misclassified
+    # as tax-exclusive base prices.
+    if payload.discount_percentage is not None and float(payload.discount_percentage) > 0:
+        discount_pct = float(payload.discount_percentage)
+        selling_base = round(dealer_price * (1.0 - discount_pct / 100.0), 2)
+    elif payload.selling_price is not None and float(payload.selling_price) > 0:
         sp_input = float(payload.selling_price)
         mrp_total_est = round(dealer_price * (1.0 + tax_perc / 100.0), 2)
         if sp_input > dealer_price and sp_input <= mrp_total_est:
@@ -2263,9 +2269,6 @@ async def estimate_product_payout(
         else:
             selling_base = sp_input
         discount_pct = round(((dealer_price - selling_base) / dealer_price) * 100.0, 2) if dealer_price > 0 else 0.0
-    elif payload.discount_percentage:
-        discount_pct = float(payload.discount_percentage)
-        selling_base = round(dealer_price * (1.0 - discount_pct / 100.0), 2)
     else:
         selling_base = dealer_price
         discount_pct = 0.0
