@@ -921,12 +921,18 @@ async def update_product(
             UserRole.PARTNER_HELPDESK_OPERATOR,
             UserRole.PARTNER_HELPDESK_SUPERVISOR,
         ]
-        is_partner_user = (current_user.partner_id is not None) or (current_user.role in partner_roles)
+        is_dealer_user = current_user.role in [
+            UserRole.DEALER, UserRole.DEALER_MANAGER, UserRole.DEALER_INVENTORY, UserRole.DEALER_ORDERS, UserRole.DEALER_FINANCE
+        ]
+        is_partner_user = (current_user.role in partner_roles) or (current_user.partner_id is not None and not is_dealer_user)
         if is_partner_user:
             if not current_user.partner_id or db_product.partner_id != current_user.partner_id:
                 raise HTTPException(status_code=403, detail="Not authorized to update this product")
         else:
-            dealer_res = await db.execute(select(DealerModel).where(DealerModel.user_id == current_user.id))
+            if current_user.dealer_id:
+                dealer_res = await db.execute(select(DealerModel).where(DealerModel.id == current_user.dealer_id))
+            else:
+                dealer_res = await db.execute(select(DealerModel).where(DealerModel.user_id == current_user.id))
             dealer = dealer_res.scalar_one_or_none()
             if not dealer or db_product.dealer_id != dealer.id:
                 raise HTTPException(status_code=403, detail="Not authorized to update this product")
@@ -1266,12 +1272,18 @@ async def delete_product(
             UserRole.PARTNER_HELPDESK_OPERATOR,
             UserRole.PARTNER_HELPDESK_SUPERVISOR,
         ]
-        is_partner_user = (current_user.partner_id is not None) or (current_user.role in partner_roles)
+        is_dealer_user = current_user.role in [
+            UserRole.DEALER, UserRole.DEALER_MANAGER, UserRole.DEALER_INVENTORY, UserRole.DEALER_ORDERS, UserRole.DEALER_FINANCE
+        ]
+        is_partner_user = (current_user.role in partner_roles) or (current_user.partner_id is not None and not is_dealer_user)
         if is_partner_user:
             if not current_user.partner_id or db_product.partner_id != current_user.partner_id:
                 raise HTTPException(status_code=403, detail="Not authorized to delete this product")
         else:
-            dealer_res = await db.execute(select(DealerModel).where(DealerModel.user_id == current_user.id))
+            if current_user.dealer_id:
+                dealer_res = await db.execute(select(DealerModel).where(DealerModel.id == current_user.dealer_id))
+            else:
+                dealer_res = await db.execute(select(DealerModel).where(DealerModel.user_id == current_user.id))
             dealer = dealer_res.scalar_one_or_none()
             if not dealer or db_product.dealer_id != dealer.id:
                 raise HTTPException(status_code=403, detail="Not authorized to delete this product")
