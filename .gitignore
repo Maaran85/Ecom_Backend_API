@@ -19,8 +19,11 @@ htmlcov/
 plan/
 scratch/
 tests/
-uploads/
-scripts
+uploads/*
+!uploads/categories/
+!uploads/subcategories/
+scripts/*
+!scripts/sync_category_images_to_db.py
 ai_reports/
 db_backups/
 

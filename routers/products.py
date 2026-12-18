@@ -110,6 +110,15 @@ async def create_category(
         await db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
+@router.post("/categories/upload-image", response_model=dict, tags=["categories"])
+async def upload_category_image(
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_admin)
+):
+    """Upload category or subcategory image (admin only)"""
+    path = await UploadService.upload_image(file, "categories")
+    return {"path": path}
+
 @router.get("/categories", response_model=List[Category], tags=["categories"])
 async def get_categories(
     skip: int = Query(0, ge=0),
@@ -1402,6 +1411,15 @@ async def create_brand(
         await db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
+@router.post("/categories/upload-image", response_model=dict, tags=["categories"])
+async def upload_category_image(
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_admin)
+):
+    """Upload category or subcategory image (admin only)"""
+    path = await UploadService.upload_image(file, "categories")
+    return {"path": path}
+
 @router.put("/brands/{brand_id}", response_model=Brand, tags=["products"])
 async def update_brand(
     brand_id: int,
@@ -1640,6 +1658,25 @@ async def get_products(
         query = query.order_by(ProductModel.created_at.desc())
     elif sort_by == "discount":
         query = query.order_by(ProductModel.discount_percentage.desc().nullslast(), ProductModel.created_at.desc())
+    elif sort_by == "trending":
+        from datetime import datetime, timedelta, timezone
+        from models.cart import Order as OrderModel
+        cutoff = datetime.now(timezone.utc) - timedelta(days=30)
+        trending_sq = (
+            select(
+                OrderItemModel.product_id.label("t_pid"),
+                func.coalesce(func.sum(OrderItemModel.quantity), 0).label("sold_qty")
+            )
+            .join(OrderModel, OrderModel.id == OrderItemModel.order_id)
+            .where(OrderModel.created_at >= cutoff, OrderModel.status != "CANCELLED")
+            .group_by(OrderItemModel.product_id)
+            .subquery()
+        )
+        query = query.outerjoin(trending_sq, trending_sq.c.t_pid == ProductModel.id).order_by(
+            func.coalesce(trending_sq.c.sold_qty, 0).desc(),
+            func.coalesce(ProductModel.average_rating, 0.0).desc(),
+            ProductModel.created_at.desc()
+        )
     elif sort_by == "name":
         query = query.order_by(ProductModel.name.asc() if sort_order == "asc" else ProductModel.name.desc())
     else:
@@ -1970,6 +2007,25 @@ async def search_products(
         query = query.order_by(ProductModel.created_at.desc())
     elif sort_by == "discount":
         query = query.order_by(ProductModel.discount_percentage.desc().nullslast(), ProductModel.created_at.desc())
+    elif sort_by == "trending":
+        from datetime import datetime, timedelta, timezone
+        from models.cart import Order as OrderModel
+        cutoff = datetime.now(timezone.utc) - timedelta(days=30)
+        trending_sq = (
+            select(
+                OrderItemModel.product_id.label("t_pid"),
+                func.coalesce(func.sum(OrderItemModel.quantity), 0).label("sold_qty")
+            )
+            .join(OrderModel, OrderModel.id == OrderItemModel.order_id)
+            .where(OrderModel.created_at >= cutoff, OrderModel.status != "CANCELLED")
+            .group_by(OrderItemModel.product_id)
+            .subquery()
+        )
+        query = query.outerjoin(trending_sq, trending_sq.c.t_pid == ProductModel.id).order_by(
+            func.coalesce(trending_sq.c.sold_qty, 0).desc(),
+            func.coalesce(ProductModel.average_rating, 0.0).desc(),
+            ProductModel.created_at.desc()
+        )
     elif sort_by == "name":
         query = query.order_by(ProductModel.name.asc() if sort_order == "asc" else ProductModel.name.desc())
     else:
