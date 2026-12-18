@@ -19,6 +19,8 @@ class FileUploadService:
     ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
     MIN_DIMENSION = 200
     MAX_DIMENSION = 4000
+    MAX_VIDEO_SIZE_MB = 50
+    ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".m4v"}
     
     # Upload directory
     UPLOAD_DIR = Path("uploads")
@@ -134,6 +136,47 @@ class FileUploadService:
                 f.write(content)
         
         # Return relative path
+        return (Path(folder) / unique_filename).as_posix()
+
+    @classmethod
+    async def validate_video(cls, file: UploadFile) -> Tuple[bool, Optional[str]]:
+        """Validate uploaded video file (format and size)."""
+        filename = file.filename or ""
+        file_ext = Path(filename).suffix.lower()
+        if not file_ext or file_ext not in cls.ALLOWED_VIDEO_EXTENSIONS:
+            return False, f"Invalid video format. Allowed: {', '.join(sorted(cls.ALLOWED_VIDEO_EXTENSIONS))}"
+
+        content = await file.read()
+        await file.seek(0)
+
+        file_size_mb = len(content) / (1024 * 1024)
+        if file_size_mb > cls.MAX_VIDEO_SIZE_MB:
+            return False, f"Video size ({file_size_mb:.1f}MB) exceeds {cls.MAX_VIDEO_SIZE_MB}MB limit"
+        if len(content) == 0:
+            return False, "Uploaded video file is empty"
+
+        return True, None
+
+    @classmethod
+    async def upload_video(cls, file: UploadFile, folder: str) -> str:
+        """Validate and store an uploaded video file, returning its relative path."""
+        is_valid, error_message = await cls.validate_video(file)
+        if not is_valid:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=error_message
+            )
+
+        file_ext = Path(file.filename or "video.mp4").suffix.lower()
+        unique_filename = f"{uuid.uuid4().hex}{file_ext}"
+        upload_path = cls._ensure_upload_dir(folder)
+        file_path = upload_path / unique_filename
+
+        await file.seek(0)
+        content = await file.read()
+        with open(file_path, "wb") as f:
+            f.write(content)
+
         return (Path(folder) / unique_filename).as_posix()
     
     @classmethod

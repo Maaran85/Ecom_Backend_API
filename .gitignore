@@ -21,4 +21,6 @@ scratch/
 tests/
 uploads/
 scripts
+ai_reports/
+db_backups/
 

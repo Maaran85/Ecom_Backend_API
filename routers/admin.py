@@ -170,7 +170,13 @@ async def get_pending_approvals(
         .where(Dealer.is_approved == False)
     )
     pending_dealers = pending_dealers_result.scalars().all()
-    pending_products_result = await db.execute(select(Product).where(Product.is_approved == False))
+    pending_products_result = await db.execute(
+        select(Product).where(
+            Product.is_approved == False,
+            Product.approval_status == "PENDING",
+            Product.is_deleted == False
+        )
+    )
     pending_products = pending_products_result.scalars().all()
     return {
         "pending_dealers": [
@@ -222,6 +228,8 @@ async def get_pending_approvals(
                 "return_policy_note": p.return_policy_note,
                 "estimated_delivery_days": p.estimated_delivery_days,
                 "is_approved": p.is_approved,
+                "approval_status": p.approval_status,
+                "reject_reasons": p.reject_reasons or [],
                 "created_at": p.created_at
             }
             for p in pending_products
@@ -986,6 +994,7 @@ async def approve_product(
         raise HTTPException(status_code=404, detail="Product not found")
     
     product.is_approved = True
+    product.approval_status = "APPROVED"
     product_name = product.name
     product_id = product.id
 
@@ -993,12 +1002,17 @@ async def approve_product(
     await db.execute(
         update(Product)
         .where(Product.parent_product_id == product.id)
-        .values(is_approved=True)
+        .values(is_approved=True, approval_status="APPROVED")
     )
     
     await db.commit()
     
-    return {"message": f"Product '{product_name}' approved successfully", "id": product_id}
+    return {
+        "message": f"Product '{product_name}' approved successfully",
+        "id": product_id,
+        "approval_status": "APPROVED",
+        "is_approved": True
+    }
 
 class RejectProductRequest(BaseModel):
     reason: str
@@ -1018,13 +1032,18 @@ async def reject_product(
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
     
+    reason_text = (payload.reason or "").strip()
+    if not reason_text:
+        raise HTTPException(status_code=400, detail="Rejection reason is required")
+
     product.is_approved = False
+    product.approval_status = "REJECTED"
     
     # Track rejection reason
     current_reasons = list(product.reject_reasons) if product.reject_reasons else []
     current_reasons.append({
         "date": datetime.utcnow().isoformat(),
-        "reason": payload.reason
+        "reason": reason_text
     })
     product.reject_reasons = current_reasons
 
@@ -1034,6 +1053,7 @@ async def reject_product(
         .where(Product.parent_product_id == product.id)
         .values(
             is_approved=False,
+            approval_status="REJECTED",
             reject_reasons=product.reject_reasons
         )
     )
@@ -1043,7 +1063,13 @@ async def reject_product(
     
     await db.commit()
     
-    return {"message": f"Product '{product_name}' rejected", "id": product_id}
+    return {
+        "message": f"Product '{product_name}' rejected",
+        "id": product_id,
+        "approval_status": "REJECTED",
+        "is_approved": False,
+        "reject_reasons": product.reject_reasons
+    }
 
 @router.get("/riders", response_model=List[RiderSchema])
 async def list_all_riders(

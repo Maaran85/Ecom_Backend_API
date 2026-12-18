@@ -101,12 +101,14 @@ class ProductBase(BaseModel):
     dealer_id: Optional[UUID] = None
     partner_id: Optional[int] = None
     images: Optional[List[str]] = None
+    videos: Optional[List[str]] = []
     subcategory_id: Optional[int] = None
     brand_id: Optional[int] = None
     hsn_code: Optional[str] = None
     tax_category_id: Optional[int] = None
     discount_percentage: Optional[int] = None
     average_rating: Optional[float] = None
+    approval_status: Optional[str] = "PENDING"
     reject_reasons: Optional[List[dict]] = []
     attributes: Optional[dict] = None
     parent_product_id: Optional[UUID] = None
@@ -164,6 +166,7 @@ class ProductUpdate(BaseModel):
     subcategory_id: Optional[int] = None
     brand_id: Optional[int] = None
     images: Optional[List[str]] = None
+    videos: Optional[List[str]] = None
     attributes: Optional[dict] = None
     is_returnable: Optional[bool] = None
     return_window_days: Optional[int] = None

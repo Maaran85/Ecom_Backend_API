@@ -775,6 +775,7 @@ async def create_product(
             db_product.discount_price = None
             db_product.discount_percentage = None
 
+    db_product.approval_status = "APPROVED" if db_product.is_approved else "PENDING"
     db.add(db_product)
     await db.flush() # Get product ID without committing
     
@@ -942,6 +943,8 @@ async def update_product(
     if current_user.role not in [UserRole.ADMIN, UserRole.SUPER_ADMIN]:
         update_data.pop("partner_id", None)
         update_data.pop("dealer_id", None)
+        update_data.pop("is_approved", None)
+        update_data.pop("approval_status", None)
     else:
         if "partner_id" in update_data and update_data["partner_id"]:
             if "dealer_id" in update_data and update_data["dealer_id"]:
@@ -1226,6 +1229,18 @@ async def update_product(
                     orphan.is_deleted = True
                     if orphan.sku:
                         orphan.sku = f"{orphan.sku}_del_{uuid.uuid4().hex[:8]}"
+
+    # If a dealer edits/rectifies a rejected or pending product, resubmit as PENDING for partner re-verification
+    if current_user.role not in [UserRole.ADMIN, UserRole.SUPER_ADMIN]:
+        if db_product.approval_status == "REJECTED" or not db_product.is_approved:
+            db_product.approval_status = "PENDING"
+            db_product.is_approved = False
+            from sqlalchemy import update as sa_update
+            await db.execute(
+                sa_update(ProductModel)
+                .where(ProductModel.parent_product_id == db_product.id)
+                .values(approval_status="PENDING", is_approved=False)
+            )
 
     await db.commit()
     await db.refresh(db_product)
@@ -2539,6 +2554,15 @@ async def upload_product_image(
 ):
     """Upload product image"""
     path = await UploadService.upload_image(file, "products")
+    return {"path": path}
+
+@router.post("/products/upload-video", response_model=dict, tags=["products"])
+async def upload_product_video(
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_dealer_or_admin)
+):
+    """Upload product video"""
+    path = await UploadService.upload_video(file, "products/videos")
     return {"path": path}
 
 @router.get("/products/recommendations", response_model=List[Product], tags=["products"])

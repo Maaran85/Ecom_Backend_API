@@ -75,12 +75,14 @@ class Product(Base):
     dealer_id = Column(UUID(as_uuid=True), ForeignKey("dealers.id"), nullable=True, index=True)
     partner_id = Column(Integer, ForeignKey("partners.id"), nullable=True, index=True)
     is_approved = Column(Boolean, default=False, nullable=False)
+    approval_status = Column(String, default="PENDING", nullable=False, server_default="PENDING")
     reject_reasons = Column(JSON, nullable=True, default=[])
     is_deleted = Column(Boolean, default=False, nullable=False)
     
     # Variant Support (Parent-Child)
     parent_product_id = Column(UUID(as_uuid=True), ForeignKey("products.id"), nullable=True, index=True)
     images = Column(JSON, nullable=False, default=[])  # Store as JSON array of image URLs
+    videos = Column(JSON, nullable=True, default=[])   # Store as JSON array of video URLs
     
     # Filter fields
     sku = Column(String, nullable=True, unique=True, index=True)
