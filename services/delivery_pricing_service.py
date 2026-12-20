@@ -110,39 +110,22 @@ async def calculate_shipment_delivery_fee(
     is_self = bool(getattr(dealer, "is_delivery_self_logistics", False))
 
     if is_self:
-        # Dealer-managed delivery: preserve existing dealer delivery settings
+        # Dealer-managed delivery: fixed delivery charge only (threshold logic disabled)
         fee = money_2dp(dealer.delivery_charge or Decimal("0.00"))
-        threshold = money_2dp(dealer.free_delivery_above or Decimal("0.00"))
-        is_free = (fee == Decimal("0.00")) or (threshold > Decimal("0.00") and subtotal_2dp >= threshold)
-        charge = Decimal("0.00") if is_free else fee
-        remaining = money_2dp(max(Decimal("0.00"), threshold - subtotal_2dp)) if (threshold > Decimal("0.00") and not is_free) else Decimal("0.00")
+        is_free = (fee == Decimal("0.00"))
 
         return ShipmentDeliveryResult(
             dealer_id=dealer_id,
             dealer_name=dealer_name,
             items_subtotal=subtotal_2dp,
-            delivery_charge=charge,
+            delivery_charge=fee,
             is_free=is_free,
-            free_above=threshold,
-            remaining_for_free=remaining,
+            free_above=Decimal("0.00"),
+            remaining_for_free=Decimal("0.00"),
             is_self_logistics=True,
         )
 
-    # Platform-managed delivery: Super Admin free delivery threshold + logistics percentage slabs.
-    threshold_cfg = await get_fee_config(db, "platform_free_delivery_threshold")
-    threshold = (
-        money_2dp(threshold_cfg.value)
-        if (threshold_cfg and threshold_cfg.is_active and threshold_cfg.value is not None)
-        else Decimal("0.00")
-    )
-
-    effective_eligible = (
-        money_2dp(platform_eligible_subtotal)
-        if platform_eligible_subtotal is not None
-        else subtotal_2dp
-    )
-
-    # 1. Zero subtotal shipment
+    # Platform-managed delivery: fixed charge only (threshold logic disabled).
     if subtotal_2dp <= Decimal("0.00"):
         return ShipmentDeliveryResult(
             dealer_id=dealer_id,
@@ -150,20 +133,22 @@ async def calculate_shipment_delivery_fee(
             items_subtotal=subtotal_2dp,
             delivery_charge=Decimal("0.00"),
             is_free=True,
-            free_above=threshold,
-            remaining_for_free=money_2dp(max(Decimal("0.00"), threshold - effective_eligible)),
+            free_above=Decimal("0.00"),
+            remaining_for_free=Decimal("0.00"),
             is_self_logistics=False,
         )
 
-    # 2. Super Admin Free-Delivery Threshold: at or above threshold, delivery is ₹0.00
-    if threshold > Decimal("0.00") and effective_eligible >= threshold:
+    fixed_fee_cfg = await get_fee_config(db, "platform_delivery_fee")
+    if fixed_fee_cfg and fixed_fee_cfg.is_active and fixed_fee_cfg.value is not None:
+        charge = money_2dp(fixed_fee_cfg.value)
+        is_free = (charge == Decimal("0.00"))
         return ShipmentDeliveryResult(
             dealer_id=dealer_id,
             dealer_name=dealer_name,
             items_subtotal=subtotal_2dp,
-            delivery_charge=Decimal("0.00"),
-            is_free=True,
-            free_above=threshold,
+            delivery_charge=charge,
+            is_free=is_free,
+            free_above=Decimal("0.00"),
             remaining_for_free=Decimal("0.00"),
             is_self_logistics=False,
         )
@@ -219,11 +204,6 @@ async def calculate_shipment_delivery_fee(
         )
 
     is_free = (charge == Decimal("0.00"))
-    remaining = (
-        money_2dp(max(Decimal("0.00"), threshold - effective_eligible))
-        if (threshold > Decimal("0.00") and not is_free)
-        else Decimal("0.00")
-    )
 
     return ShipmentDeliveryResult(
         dealer_id=dealer_id,
@@ -231,8 +211,8 @@ async def calculate_shipment_delivery_fee(
         items_subtotal=subtotal_2dp,
         delivery_charge=charge,
         is_free=is_free,
-        free_above=threshold,
-        remaining_for_free=remaining,
+        free_above=Decimal("0.00"),
+        remaining_for_free=Decimal("0.00"),
         is_self_logistics=False,
         slab_id=applied_slab_id,
         applied_rate=applied_rate,
@@ -259,15 +239,9 @@ async def calculate_cart_delivery_pricing(
         res = await db.execute(stmt)
         active_slabs = list(res.scalars().all())
 
-    threshold_cfg = await get_fee_config(db, "platform_free_delivery_threshold")
-    threshold = (
-        money_2dp(threshold_cfg.value)
-        if (threshold_cfg and threshold_cfg.is_active and threshold_cfg.value is not None)
-        else Decimal("0.00")
-    )
+    threshold = Decimal("0.00")
 
     # 1. Separate platform shipments and self-logistics shipments
-    # Free delivery thresholds are applied ONLY to serviceable items.
     platform_shipments = [
         s for s in dealer_shipments
         if not bool(getattr(s["dealer"], "is_delivery_self_logistics", False))
@@ -277,12 +251,8 @@ async def calculate_cart_delivery_pricing(
     platform_eligible_subtotal = money_2dp(
         sum((money_2dp(s["subtotal"]) for s in platform_shipments), Decimal("0.00"))
     )
-    qualifies_for_free = (threshold > Decimal("0.00") and platform_eligible_subtotal >= threshold)
-    remaining_for_free = (
-        money_2dp(max(Decimal("0.00"), threshold - platform_eligible_subtotal))
-        if (threshold > Decimal("0.00") and not qualifies_for_free)
-        else Decimal("0.00")
-    )
+    qualifies_for_free = False
+    remaining_for_free = Decimal("0.00")
 
     shipments_map: Dict[Any, ShipmentDeliveryResult] = {}
     total_delivery = Decimal("0.00")

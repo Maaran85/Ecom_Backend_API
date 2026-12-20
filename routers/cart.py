@@ -785,9 +785,9 @@ async def create_order(
                 tax_categories=active_tax_cats
             )
 
-            if is_f or not ship_app:
+            if is_f or not ship_app or getattr(shipment_res, "slab_id", None) is None:
                 del_gst_dec = Decimal("0.00")
-                total_del_dec = Decimal("0.00")
+                total_del_dec = Decimal("0.00") if is_f else base_del_dec
             else:
                 del_gst_dec = money_2dp(base_del_dec * ship_rate_factor)
                 total_del_dec = money_2dp(base_del_dec + del_gst_dec)

@@ -2875,9 +2875,9 @@ async def delivery_preview(
             tax_categories=active_tax_cats
         )
 
-        if is_free or not ship_applicable:
+        if is_free or not ship_applicable or getattr(shipment_res, "slab_id", None) is None:
             del_gst_dec = Decimal("0.00")
-            charge_dec = Decimal("0.00")
+            charge_dec = Decimal("0.00") if is_free else base_charge_dec
         else:
             del_gst_dec = money_2dp(base_charge_dec * ship_rate_factor)
             charge_dec = money_2dp(base_charge_dec + del_gst_dec)
@@ -2937,9 +2937,9 @@ async def delivery_preview(
             tax_categories=active_tax_cats
         )
 
-        if is_f or not shipment_res or not ship_applicable:
+        if is_f or not shipment_res or not ship_applicable or getattr(shipment_res, "slab_id", None) is None:
             d_gst = Decimal("0.00")
-            d_charge = Decimal("0.00")
+            d_charge = Decimal("0.00") if (is_f or not shipment_res) else d_base
         else:
             d_gst = money_2dp(d_base * ship_rate_factor)
             d_charge = money_2dp(d_base + d_gst)
