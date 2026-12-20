@@ -138,22 +138,7 @@ async def calculate_shipment_delivery_fee(
             is_self_logistics=False,
         )
 
-    fixed_fee_cfg = await get_fee_config(db, "platform_delivery_fee")
-    if fixed_fee_cfg and fixed_fee_cfg.is_active and fixed_fee_cfg.value is not None:
-        charge = money_2dp(fixed_fee_cfg.value)
-        is_free = (charge == Decimal("0.00"))
-        return ShipmentDeliveryResult(
-            dealer_id=dealer_id,
-            dealer_name=dealer_name,
-            items_subtotal=subtotal_2dp,
-            delivery_charge=charge,
-            is_free=is_free,
-            free_above=Decimal("0.00"),
-            remaining_for_free=Decimal("0.00"),
-            is_self_logistics=False,
-        )
-
-    # 3. Below threshold: calculate delivery fee using applicable active logistics slab
+    # Platform-managed delivery: use active logistics billing slab % / amount (threshold logic disabled).
     if active_slabs is None:
         stmt = (
             select(BillingSlab)
@@ -197,11 +182,8 @@ async def calculate_shipment_delivery_fee(
         pct_factor = pct_dec if pct_dec < Decimal("1.0") else pct_dec / Decimal("100.0")
         charge = money_2dp(subtotal_2dp * pct_factor)
     else:
-        max_price_display = f"₹{slab.max_price}" if slab.max_price is not None else "∞"
-        raise DeliveryPricingConfigurationError(
-            f"Missing customer logistics fee percentage or amount on active billing slab ID {slab.id} "
-            f"(range: ₹{slab.min_price}-{max_price_display}) for subtotal ₹{subtotal_2dp}."
-        )
+        # No customer_amount or customer_percentage configured on this slab -> treat as 0.00
+        charge = Decimal("0.00")
 
     is_free = (charge == Decimal("0.00"))
 
