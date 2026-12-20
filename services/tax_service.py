@@ -312,18 +312,19 @@ class TaxService:
                     dealer_campaigns_map.setdefault(d_id, []).append((float(d_pct), pid_set, camp_name))
 
         def _best_discount_info(base_pct: float, d_id, prod_id, parent_id=None) -> tuple[float, Optional[str]]:
-            best = base_pct
+            best_camp = 0.0
             winning_camp: Optional[str] = None
             if not d_id or d_id not in dealer_campaigns_map:
-                return best, winning_camp
+                return min(100.0, base_pct), winning_camp
             p_str = str(prod_id) if prod_id is not None else None
             par_str = str(parent_id) if parent_id is not None else None
             for camp_pct, pid_set, camp_name in dealer_campaigns_map[d_id]:
                 if (p_str and p_str in pid_set) or (par_str and par_str in pid_set):
-                    if camp_pct > best:
-                        best = camp_pct
+                    if camp_pct > best_camp:
+                        best_camp = camp_pct
                         winning_camp = camp_name
-            return best, winning_camp
+            total_disc = min(100.0, base_pct + best_camp)
+            return total_disc, winning_camp
 
         for p in prod_list:
             if not p:

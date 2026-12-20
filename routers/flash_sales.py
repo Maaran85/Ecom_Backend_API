@@ -217,7 +217,7 @@ async def get_active_flash_sales(
             if db_products:
                 await TaxService.apply_dynamic_product_pricing(db, db_products)
             for p in db_products:
-                disc_pct = part_by_pid.get(str(p.id), float(p.discount_percentage or 0.0))
+                disc_pct = float(p.discount_percentage) if p.discount_percentage is not None else part_by_pid.get(str(p.id), 0.0)
                 base_mrp = float(p.mrp or p.selling_price or p.dealer_price or 0.0)
                 products_data.append({
                     "id": p.id,
