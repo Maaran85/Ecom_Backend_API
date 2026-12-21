@@ -729,82 +729,104 @@ async def create_order(
             .execution_options(synchronize_session=False)
         )
 
-    # ── Delivery Charge Breakdown (Cart-Level Free Delivery & Logistics Slabs) ──
+    # ── Delivery Charge Breakdown (Per-Item Logistics Slabs for Platform Delivery, Flat Fee for Self-Logistics) ──
     dealer_fees_map: dict[int, dict] = {}
     if dealer_subtotals:
-        from services.delivery_pricing_service import calculate_cart_delivery_pricing, DeliveryPricingConfigurationError
+        from services.delivery_pricing_service import (
+            calculate_cart_delivery_pricing,
+            calculate_item_logistics_delivery,
+            DeliveryPricingConfigurationError,
+        )
         dealers_res = await db.execute(
             select(DealerModel).where(DealerModel.id.in_(list(dealer_subtotals.keys())))
         )
         dealers_list = dealers_res.scalars().all()
         dealers_dict = {d.id: d for d in dealers_list}
 
-        # Compute net dealer subtotals after applicable discounts & coupons on net taxable basic
-        dealer_shipments = []
+        # Self-logistics dealers keep per-dealer flat delivery charge; platform-managed dealers use per-item slabs (no summation)
+        self_logistics_shipments = []
         for dealer_obj in dealers_list:
-            dealer_gross = dealer_subtotals.get(dealer_obj.id, 0.0)
-            dealer_taxable_subtotal = sum(
-                Decimal(str(it["tax_data"].get("taxable_amount", it["price"] * it["quantity"])))
-                for it in order_items_data if it["dealer_id"] == dealer_obj.id
-            )
-            if applied_coupon and applied_coupon.dealer_id:
-                dealer_disc = total_discount_amount if applied_coupon.dealer_id == dealer_obj.id else 0.0
-            else:
-                dealer_disc = round((dealer_gross / total_amount) * total_discount_amount, 2) if total_amount > 0 else 0.0
-            dealer_net = max(0.0, round(dealer_gross - dealer_disc, 2))
-            disc_ratio = (float(dealer_taxable_subtotal) / dealer_gross) if dealer_gross > 0 else 1.0
-            dealer_taxable_net = max(Decimal("0.00"), dealer_taxable_subtotal - Decimal(str(round(dealer_disc * disc_ratio, 2))))
-            dealer_shipments.append({
-                "dealer": dealer_obj,
-                "subtotal": dealer_taxable_net,
-                "gross_subtotal": dealer_gross,
-                "net_subtotal": dealer_net,
-            })
+            if getattr(dealer_obj, "is_delivery_self_logistics", False):
+                dealer_gross = dealer_subtotals.get(dealer_obj.id, 0.0)
+                dealer_taxable_subtotal = sum(
+                    Decimal(str(it["tax_data"].get("taxable_amount", it["price"] * it["quantity"])))
+                    for it in order_items_data if it["dealer_id"] == dealer_obj.id
+                )
+                if applied_coupon and applied_coupon.dealer_id:
+                    dealer_disc = total_discount_amount if applied_coupon.dealer_id == dealer_obj.id else 0.0
+                else:
+                    dealer_disc = round((dealer_gross / total_amount) * total_discount_amount, 2) if total_amount > 0 else 0.0
+                dealer_net = max(0.0, round(dealer_gross - dealer_disc, 2))
+                disc_ratio = (float(dealer_taxable_subtotal) / dealer_gross) if dealer_gross > 0 else 1.0
+                dealer_taxable_net = max(Decimal("0.00"), dealer_taxable_subtotal - Decimal(str(round(dealer_disc * disc_ratio, 2))))
+                self_logistics_shipments.append({
+                    "dealer": dealer_obj,
+                    "subtotal": dealer_taxable_net,
+                    "gross_subtotal": dealer_gross,
+                    "net_subtotal": dealer_net,
+                })
 
-        try:
-            cart_delivery_res = await calculate_cart_delivery_pricing(
-                db=db,
-                dealer_shipments=dealer_shipments,
-                active_slabs=active_slabs,
-            )
-        except DeliveryPricingConfigurationError as dp_err:
-            raise HTTPException(status_code=400, detail=str(dp_err))
+        if self_logistics_shipments:
+            try:
+                cart_delivery_res = await calculate_cart_delivery_pricing(
+                    db=db,
+                    dealer_shipments=self_logistics_shipments,
+                    active_slabs=active_slabs,
+                )
+            except DeliveryPricingConfigurationError as dp_err:
+                raise HTTPException(status_code=400, detail=str(dp_err))
 
-        for ds in dealer_shipments:
-            dealer_obj = ds["dealer"]
-            shipment_res = cart_delivery_res.shipments.get(dealer_obj.id) or cart_delivery_res.shipments.get(str(dealer_obj.id))
-            if not shipment_res:
+            for ds in self_logistics_shipments:
+                dealer_obj = ds["dealer"]
+                shipment_res = cart_delivery_res.shipments.get(dealer_obj.id) or cart_delivery_res.shipments.get(str(dealer_obj.id))
+                if not shipment_res:
+                    continue
+                base_del_dec = Decimal(str(round(float(shipment_res.delivery_charge), 2)))
+                dealer_fees_map[dealer_obj.id] = {
+                    "fee": base_del_dec,
+                    "base_fee": base_del_dec,
+                    "gst_fee": Decimal("0.00"),
+                    "gst_rate": 0.0,
+                    "total_dealer_subtotal": ds["gross_subtotal"],
+                    "allocated_total": Decimal("0.00"),
+                    "allocated_base": Decimal("0.00"),
+                    "remaining_items_count": sum(1 for it in order_items_data if it["dealer_id"] == dealer_obj.id),
+                    "slab_id": shipment_res.slab_id,
+                    "applied_rate": float(shipment_res.applied_rate) if shipment_res.applied_rate is not None else None,
+                }
+                total_delivery_charge += float(base_del_dec)
+
+        # Per-item logistics calculation for platform-managed dealers (no summation across items)
+        for it in order_items_data:
+            dealer_obj = dealers_dict.get(it["dealer_id"])
+            if not dealer_obj or getattr(dealer_obj, "is_delivery_self_logistics", False):
                 continue
-            base_del_dec = Decimal(str(round(float(shipment_res.delivery_charge), 2)))
-            is_f = shipment_res.is_free or (base_del_dec <= Decimal("0.00"))
-            
-            ship_disp_rate, ship_rate_factor, ship_app = resolve_slab_gst_rate(
-                getattr(shipment_res, "gst_type", None),
-                "logistics",
-                cust_ship_cfg or logistics_cfg,
-                tax_categories=active_tax_cats
-            )
-
-            if is_f or not ship_app or getattr(shipment_res, "slab_id", None) is None:
-                del_gst_dec = Decimal("0.00")
-                total_del_dec = Decimal("0.00") if is_f else base_del_dec
+            it_sub = round(it["price"] * it["quantity"], 2)
+            if total_amount > 0 and total_discount_amount > 0:
+                if applied_coupon and applied_coupon.dealer_id:
+                    it_coupon = round((it_sub / total_amount) * total_discount_amount, 2) if applied_coupon.dealer_id == dealer_obj.id else 0.0
+                else:
+                    it_coupon = round((it_sub / total_amount) * total_discount_amount, 2)
             else:
-                del_gst_dec = money_2dp(base_del_dec * ship_rate_factor)
-                total_del_dec = money_2dp(base_del_dec + del_gst_dec)
+                it_coupon = 0.0
+            it_taxable_base = Decimal(str(it["tax_data"].get("taxable_amount", it_sub)))
+            it_disc_factor = (Decimal(str(max(0.0, it_sub - it_coupon))) / Decimal(str(it_sub))) if it_sub > 0 else Decimal("1.0")
+            it_net_taxable = Decimal(str(round(float(it_taxable_base * it_disc_factor), 2)))
 
-            dealer_fees_map[dealer_obj.id] = {
-                "fee": total_del_dec,
-                "base_fee": base_del_dec,
-                "gst_fee": del_gst_dec,
-                "gst_rate": ship_disp_rate,
-                "total_dealer_subtotal": ds["gross_subtotal"],
-                "allocated_total": Decimal("0.00"),
-                "allocated_base": Decimal("0.00"),
-                "remaining_items_count": sum(1 for it in order_items_data if it["dealer_id"] == dealer_obj.id),
-                "slab_id": shipment_res.slab_id,
-                "applied_rate": float(shipment_res.applied_rate) if shipment_res.applied_rate is not None else None,
-            }
-            total_delivery_charge += float(total_del_dec)
+            try:
+                it_del_res = await calculate_item_logistics_delivery(
+                    db=db,
+                    dealer=dealer_obj,
+                    item_net_taxable=it_net_taxable,
+                    active_slabs=active_slabs,
+                    active_tax_cats=active_tax_cats,
+                    fallback_cfg=cust_ship_cfg or logistics_cfg,
+                )
+            except DeliveryPricingConfigurationError as dp_err:
+                raise HTTPException(status_code=400, detail=str(dp_err))
+
+            it["delivery_res"] = it_del_res
+            total_delivery_charge += float(it_del_res["total_fee"])
 
     # Check total available stock across hubs in a single batched query (accounting for ring-fenced auction stock)
     if stock_updates:
@@ -906,8 +928,13 @@ async def create_order(
         item_delivery = 0.0
         item_delivery_base = 0.0
         item_delivery_gst = 0.0
+        item_del_res = item_data.get("delivery_res")
         dealer_info = dealer_fees_map.get(item_data["dealer_id"])
-        if dealer_info and dealer_info.get("fee", Decimal("0.00")) > Decimal("0.00") and dealer_info.get("total_dealer_subtotal", 0.0) > 0:
+        if item_del_res is not None:
+            item_delivery = float(item_del_res["total_fee"])
+            item_delivery_base = float(item_del_res["base_fee"])
+            item_delivery_gst = float(item_del_res["gst_fee"])
+        elif dealer_info and dealer_info.get("fee", Decimal("0.00")) > Decimal("0.00") and dealer_info.get("total_dealer_subtotal", 0.0) > 0:
             shipment_fee_total = dealer_info["fee"]
             shipment_fee_base = dealer_info["base_fee"]
             dealer_sub = Decimal(str(dealer_info["total_dealer_subtotal"]))
@@ -1013,8 +1040,18 @@ async def create_order(
         mkt_cust_rate = float(mkt_slab.customer_percentage) if (mkt_slab and mkt_slab.customer_percentage is not None) else None
         snap_log_cust = item_delivery_base
         snap_log_cust_gst = item_delivery_gst
-        log_cust_rate = dealer_info.get("applied_rate") if dealer_info else (float(log_slab.customer_percentage) if (log_slab and log_slab.customer_percentage is not None) else None)
-        log_cust_slab_id = dealer_info.get("slab_id") if dealer_info else (log_slab.id if log_slab else None)
+        if item_del_res is not None:
+            log_cust_rate = item_del_res["applied_rate"]
+            log_cust_slab_id = item_del_res["slab_id"]
+            log_cust_gst_rate = item_del_res["gst_rate"]
+        elif dealer_info:
+            log_cust_rate = dealer_info.get("applied_rate")
+            log_cust_slab_id = dealer_info.get("slab_id")
+            log_cust_gst_rate = dealer_info.get("gst_rate", eff_log_disp_rate)
+        else:
+            log_cust_rate = float(log_slab.customer_percentage) if (log_slab and log_slab.customer_percentage is not None) else None
+            log_cust_slab_id = log_slab.id if log_slab else None
+            log_cust_gst_rate = eff_log_disp_rate
 
         dealer_obj = dealers_dict.get(item_data["dealer_id"])
         item_del_type = "own_rider" if (dealer_obj and dealer_obj.is_delivery_self_logistics) else "logistics"
@@ -1058,7 +1095,7 @@ async def create_order(
                 logistics_slab_id=log_cust_slab_id,
                 logistics_fee_gst_rate=eff_log_disp_rate,
                 logistics_fee_gst_amount=snap_log_gst_amount,
-                customer_delivery_gst_rate=dealer_info.get("gst_rate", eff_log_disp_rate) if dealer_info else eff_log_disp_rate,
+                customer_delivery_gst_rate=log_cust_gst_rate,
                 customer_delivery_gst_amount=snap_log_cust_gst,
                 delivery_type=item_del_type,
                 return_window_days=item_data.get("return_window_days"),

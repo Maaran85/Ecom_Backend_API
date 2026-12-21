@@ -2962,7 +2962,13 @@ async def delivery_preview(
             "allocated_base": Decimal("0.00"),
         }
 
-    # Calculate platform fee and per-item delivery/marketplace breakdown
+    # Calculate platform fee and per-item delivery/marketplace breakdown (per-item logistics, no summation)
+    from services.delivery_pricing_service import calculate_item_logistics_delivery
+    dealers_by_id = {d.id: d for d in dealers}
+    for d in dealers:
+        dealers_by_id[str(d.id)] = d
+    platform_dealer_totals: dict[Any, dict] = {}
+
     total_platform_fee_base = Decimal("0.00")
     total_platform_fee_gst = Decimal("0.00")
     total_platform_fee = Decimal("0.00")
@@ -2981,7 +2987,19 @@ async def delivery_preview(
         else:
             line_taxable_dec = line_subtotal_dec
 
-        mp_slab = match_slab_from_list(active_slabs, "marketplace", line_taxable_dec)
+        # Coupon discount allocation
+        if total_gross > 0 and total_discount_amount > 0:
+            if applied_coupon and applied_coupon.dealer_id:
+                item_coupon = round((line_subtotal / total_gross) * total_discount_amount, 2) if applied_coupon.dealer_id == item_prod.dealer_id else 0.0
+            else:
+                item_coupon = round((line_subtotal / total_gross) * total_discount_amount, 2)
+        else:
+            item_coupon = 0.0
+
+        disc_ratio_item = (float(line_taxable_dec) / line_subtotal) if line_subtotal > 0 else 1.0
+        line_net_taxable_dec = max(Decimal("0.00"), line_taxable_dec - Decimal(str(round(item_coupon * disc_ratio_item, 2))))
+
+        mp_slab = match_slab_from_list(active_slabs, "marketplace", line_net_taxable_dec)
         if mp_slab and mp_slab.customer_percentage:
             item_mp_disp_rate, item_mp_rate_factor, item_mp_applicable = resolve_slab_gst_rate(
                 mp_slab.gst_type,
@@ -2989,7 +3007,7 @@ async def delivery_preview(
                 marketplace_cfg,
                 tax_categories=active_tax_cats
             )
-            fee_base = money_2dp(line_taxable_dec * Decimal(str(mp_slab.customer_percentage)))
+            fee_base = money_2dp(line_net_taxable_dec * Decimal(str(mp_slab.customer_percentage)))
             fee_gst = money_2dp(fee_base * item_mp_rate_factor) if item_mp_applicable else Decimal("0.00")
             fee_total = money_2dp(fee_base + fee_gst)
         else:
@@ -3002,9 +3020,40 @@ async def delivery_preview(
         total_platform_fee_gst += fee_gst
         total_platform_fee += fee_total
 
-        # Delivery fee allocation for this item
+        # Delivery fee for this individual item (no summation across items for platform logistics)
+        d_obj = dealers_by_id.get(item_prod.dealer_id) or dealers_by_id.get(str(item_prod.dealer_id))
         d_alloc = dealer_alloc_map.get(item_prod.dealer_id)
-        if d_alloc and d_alloc["charge"] > 0 and d_alloc["subtotal"] > 0:
+        item_del_gst_rate = float(d_alloc.get("gst_rate", del_display_rate)) if d_alloc else del_display_rate
+
+        if d_obj and not getattr(d_obj, "is_delivery_self_logistics", False):
+            item_del_res = await calculate_item_logistics_delivery(
+                db=db,
+                dealer=d_obj,
+                item_net_taxable=line_net_taxable_dec,
+                active_slabs=active_slabs,
+                active_tax_cats=active_tax_cats,
+                fallback_cfg=cust_ship_cfg or partner_log_cfg,
+            )
+            item_del_base_dec = item_del_res["base_fee"]
+            item_del_gst_dec = item_del_res["gst_fee"]
+            item_del_total_dec = item_del_res["total_fee"]
+            item_del_gst_rate = item_del_res["gst_rate"]
+            item_delivery_fee = max(0.0, float(item_del_total_dec))
+            item_delivery_base = max(0.0, float(item_del_base_dec))
+            item_delivery_gst = max(0.0, float(item_del_gst_dec))
+
+            p_tot = platform_dealer_totals.setdefault(d_obj.id, {
+                "charge": Decimal("0.00"),
+                "base_charge": Decimal("0.00"),
+                "gst_charge": Decimal("0.00"),
+                "gst_rate": item_del_gst_rate,
+            })
+            p_tot["charge"] += item_del_total_dec
+            p_tot["base_charge"] += item_del_base_dec
+            p_tot["gst_charge"] += item_del_gst_dec
+            if item_del_gst_rate > 0:
+                p_tot["gst_rate"] = item_del_gst_rate
+        elif d_alloc and d_alloc["charge"] > 0 and d_alloc["subtotal"] > 0:
             if d_alloc["rem_items"] <= 1:
                 item_del_total_dec = d_alloc["charge"] - d_alloc["allocated_total"]
                 item_del_base_dec = d_alloc["base_charge"] - d_alloc["allocated_base"]
@@ -3023,15 +3072,6 @@ async def delivery_preview(
             item_delivery_fee = 0.0
             item_delivery_base = 0.0
             item_delivery_gst = 0.0
-
-        # Coupon discount allocation
-        if total_gross > 0 and total_discount_amount > 0:
-            if applied_coupon and applied_coupon.dealer_id:
-                item_coupon = round((line_subtotal / total_gross) * total_discount_amount, 2) if applied_coupon.dealer_id == item_prod.dealer_id else 0.0
-            else:
-                item_coupon = round((line_subtotal / total_gross) * total_discount_amount, 2)
-        else:
-            item_coupon = 0.0
 
         item_payable = round(float(max(Decimal("0.00"), line_subtotal_dec - Decimal(str(item_coupon))) + Decimal(str(item_delivery_fee)) + fee_total), 2)
         item_key = (parent_pid, var_id, ci_obj.id if ci_obj else None)
@@ -3063,11 +3103,26 @@ async def delivery_preview(
             "delivery_fee": round(item_delivery_fee, 2),
             "delivery_fee_base": round(item_delivery_base, 2),
             "delivery_fee_gst": round(item_delivery_gst, 2),
-            "delivery_fee_gst_rate": round(float(d_alloc.get("gst_rate", del_display_rate)) if d_alloc else del_display_rate, 2),
+            "delivery_fee_gst_rate": round(item_del_gst_rate, 2),
             "payable_amount": item_payable,
             "is_serviceable": item_is_serv,
             "unserviceable_reason": item_unserv_reason,
         })
+
+    # Sync per-dealer summary breakdown with per-item totals for platform-managed dealers
+    for b in breakdown:
+        p_tot = platform_dealer_totals.get(b["dealer_id"])
+        if p_tot is not None:
+            b["delivery_charge"] = round(float(p_tot["charge"]), 2)
+            b["delivery_base"] = round(float(p_tot["base_charge"]), 2)
+            b["delivery_gst"] = round(float(p_tot["gst_charge"]), 2)
+            b["delivery_gst_rate"] = round(float(p_tot["gst_rate"]), 2)
+            b["is_free"] = (p_tot["charge"] <= Decimal("0.00"))
+            if b["dealer_id"] in dealer_alloc_map:
+                dealer_alloc_map[b["dealer_id"]]["charge"] = p_tot["charge"]
+                dealer_alloc_map[b["dealer_id"]]["base_charge"] = p_tot["base_charge"]
+                dealer_alloc_map[b["dealer_id"]]["gst_charge"] = p_tot["gst_charge"]
+                dealer_alloc_map[b["dealer_id"]]["gst_rate"] = p_tot["gst_rate"]
 
     all_serviceable = (
         all(it.get("is_serviceable", True) for it in items_breakdown)
