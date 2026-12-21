@@ -702,14 +702,55 @@ async def check_serviceability_full(
                         "state": (hub.state or "").strip()
                     })
 
-    # Helper: calculate delivery fee if serviceable
+    # Helper: calculate delivery fee if serviceable (matches Cart/Checkout/Invoice)
     async def _compute_delivery_fee() -> Optional[float]:
         if not dealer or not target_item:
             return None
         try:
-            item_price = Decimal(str(getattr(target_item, 'selling_price', 0.0) or 0.0))
-            fee_res = await calculate_shipment_delivery_fee(db, dealer, item_price)
-            return float(fee_res.delivery_charge)
+            from services.tax_service import TaxService
+            from services.fee_service import resolve_slab_gst_rate
+            from services.configuration_service import get_fee_config
+            from models.tax import TaxCategory
+
+            to_price = [target_item]
+            if target_product and target_product is not target_item:
+                to_price.append(target_product)
+            await TaxService.apply_dynamic_product_pricing(db, to_price)
+
+            raw_sell = float(
+                target_item.selling_price
+                if getattr(target_item, "selling_price", None) is not None
+                else (getattr(target_item, "mrp", None) or getattr(target_item, "dealer_price", 0.0) or 0.0)
+            )
+            t_perc = float(
+                getattr(target_item, "tax_perc", None)
+                or (getattr(target_product, "tax_perc", 0.0) if target_product else 0.0)
+                or 0.0
+            )
+            qty_val = max(1, int(quantity or 1))
+            taxable_unit = round(raw_sell / (1.0 + (t_perc / 100.0)), 2) if t_perc > 0 else raw_sell
+            taxable_subtotal = Decimal(str(round(taxable_unit * qty_val, 2)))
+
+            fee_res = await calculate_shipment_delivery_fee(db, dealer, taxable_subtotal)
+            base_charge = money_2dp(fee_res.delivery_charge)
+            if fee_res.is_self_logistics or fee_res.is_free or base_charge <= Decimal("0.00") or fee_res.slab_id is None:
+                return float(base_charge)
+
+            tc_res = await db.execute(select(TaxCategory).where(TaxCategory.is_active == True))
+            active_tax_cats = list(tc_res.scalars().all())
+            cust_ship_cfg = await get_fee_config(db, "customer_shipping_fee")
+            partner_log_cfg = await get_fee_config(db, "partner_logistics_fee")
+            _, ship_rate_factor, ship_applicable = resolve_slab_gst_rate(
+                getattr(fee_res, "gst_type", None),
+                "logistics",
+                cust_ship_cfg or partner_log_cfg,
+                tax_categories=active_tax_cats,
+            )
+            if not ship_applicable:
+                return float(base_charge)
+
+            del_gst = money_2dp(base_charge * ship_rate_factor)
+            return float(money_2dp(base_charge + del_gst))
         except Exception:
             return None
 
