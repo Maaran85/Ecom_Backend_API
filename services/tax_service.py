@@ -344,7 +344,11 @@ class TaxService:
 
             t_price = round(base * (t_rate / 100.0), 2)
             mrp_val = round(base + t_price, 2)
-            base_disc_pct = float(p.discount_percentage) if getattr(p, "discount_percentage", None) is not None else 0.0
+            if not hasattr(p, "_base_discount_percentage"):
+                base_disc_pct = float(p.discount_percentage) if getattr(p, "discount_percentage", None) is not None else 0.0
+                setattr(p, "_base_discount_percentage", base_disc_pct)
+            else:
+                base_disc_pct = float(getattr(p, "_base_discount_percentage"))
             disc_pct, winning_camp = _best_discount_info(
                 base_disc_pct,
                 getattr(p, "dealer_id", None),
@@ -376,7 +380,11 @@ class TaxService:
                     c_tax_rate = tax_map.get(c_tax_cat, t_rate)
                     c_tax_amt = round(c_base * (c_tax_rate / 100.0), 2)
                     c_mrp = round(c_base + c_tax_amt, 2)
-                    c_base_disc = float(c.discount_percentage) if getattr(c, "discount_percentage", None) is not None else base_disc_pct
+                    if not hasattr(c, "_base_discount_percentage"):
+                        c_base_disc = float(c.discount_percentage) if getattr(c, "discount_percentage", None) is not None else base_disc_pct
+                        setattr(c, "_base_discount_percentage", c_base_disc)
+                    else:
+                        c_base_disc = float(getattr(c, "_base_discount_percentage"))
                     c_disc, c_winning_camp = _best_discount_info(
                         c_base_disc,
                         getattr(c, "dealer_id", None) or getattr(p, "dealer_id", None),
