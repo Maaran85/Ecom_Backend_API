@@ -796,15 +796,13 @@ async def create_order(
                 }
                 total_delivery_charge += float(base_del_dec)
 
-        # Per-item logistics calculation for platform-managed dealers (no summation across items)
+        # Per-item marketplace fee (post-coupon) & logistics calculation for platform-managed dealers (no summation across items)
         for it in order_items_data:
             dealer_obj = dealers_dict.get(it["dealer_id"])
-            if not dealer_obj or getattr(dealer_obj, "is_delivery_self_logistics", False):
-                continue
             it_sub = round(it["price"] * it["quantity"], 2)
             if total_amount > 0 and total_discount_amount > 0:
                 if applied_coupon and applied_coupon.dealer_id:
-                    it_coupon = round((it_sub / total_amount) * total_discount_amount, 2) if applied_coupon.dealer_id == dealer_obj.id else 0.0
+                    it_coupon = round((it_sub / total_amount) * total_discount_amount, 2) if (dealer_obj and applied_coupon.dealer_id == dealer_obj.id) else 0.0
                 else:
                     it_coupon = round((it_sub / total_amount) * total_discount_amount, 2)
             else:
@@ -812,6 +810,32 @@ async def create_order(
             it_taxable_base = Decimal(str(it["tax_data"].get("taxable_amount", it_sub)))
             it_disc_factor = (Decimal(str(max(0.0, it_sub - it_coupon))) / Decimal(str(it_sub))) if it_sub > 0 else Decimal("1.0")
             it_net_taxable = Decimal(str(round(float(it_taxable_base * it_disc_factor), 2)))
+
+            # Recompute customer Marketplace fee on post-coupon net taxable (matches delivery-preview)
+            if total_discount_amount > 0:
+                mp_slab_post = match_slab_from_list(active_slabs, "marketplace", it_net_taxable)
+                if mp_slab_post and mp_slab_post.customer_percentage:
+                    mp_disp_r, mp_fac, mp_app = resolve_slab_gst_rate(
+                        mp_slab_post.gst_type,
+                        "marketplace",
+                        marketplace_cfg,
+                        tax_categories=active_tax_cats,
+                    )
+                    mp_b = money_2dp(it_net_taxable * Decimal(str(mp_slab_post.customer_percentage)))
+                    mp_g = money_2dp(mp_b * mp_fac) if mp_app else Decimal("0.00")
+                    mp_t = money_2dp(mp_b + mp_g)
+                else:
+                    mp_disp_r = 0.0
+                    mp_b = Decimal("0.00")
+                    mp_g = Decimal("0.00")
+                    mp_t = Decimal("0.00")
+                it["platform_fee"] = float(mp_t)
+                it["platform_fee_base"] = float(mp_b)
+                it["platform_fee_gst"] = float(mp_g)
+                it["platform_fee_gst_rate"] = float(mp_disp_r)
+
+            if not dealer_obj or getattr(dealer_obj, "is_delivery_self_logistics", False):
+                continue
 
             try:
                 it_del_res = await calculate_item_logistics_delivery(
@@ -1005,9 +1029,9 @@ async def create_order(
                 )
             )
         
-        # Compute transaction-time billing slab snapshot values using pre-fetched slabs and configurations
+        # Compute transaction-time billing slab snapshot values using pre-fetched slabs and configurations (post-coupon, pre-wallet)
         taxable_item_base = Decimal(str(tax_data.get("taxable_amount", item_subtotal)))
-        disc_factor = (Decimal(str(max(0.0, item_subtotal - total_item_discount))) / Decimal(str(item_subtotal))) if item_subtotal > 0 else Decimal("1.0")
+        disc_factor = (Decimal(str(max(0.0, item_subtotal - item_discount))) / Decimal(str(item_subtotal))) if item_subtotal > 0 else Decimal("1.0")
         net_taxable_val = Decimal(str(round(float(taxable_item_base * disc_factor), 2)))
 
         mp_slab = match_slab_from_list(active_slabs, "marketplace", net_taxable_val)
