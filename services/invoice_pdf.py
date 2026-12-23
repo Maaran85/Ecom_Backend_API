@@ -97,7 +97,7 @@ def _resolve_image_local_path(url_or_path) -> getattr:
     return None
 
 
-def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, shipping_address, marketplace_sac="998314", marketing_sac="998314", logistics_sac="996812"):
+def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, shipping_address, marketplace_sac="998314", marketing_sac="998314", logistics_sac="996812", partner=None):
     """
     Generates Customer Invoice PDF following exact multi-section format (STANDARDIZED GST-EXCLUSIVE ROUNDING MODEL):
     
@@ -474,7 +474,17 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
         sgst_rate = getattr(item, 'sgst_rate', None)
         igst_rate = getattr(item, 'igst_rate', None)
 
-        if (is_inter_state_order and ((igst_rate is not None and igst_rate > 0) or getattr(item, 'igst_amount', 0) > 0)) or (igst_rate is not None and igst_rate > 0):
+        item_igst_amt = float(getattr(item, 'igst_amount', 0) or 0)
+        item_cgst_amt = float(getattr(item, 'cgst_amount', 0) or 0)
+        item_sgst_amt = float(getattr(item, 'sgst_amount', 0) or 0)
+
+        if item_igst_amt > 0 and item_cgst_amt <= 0 and item_sgst_amt <= 0:
+            is_item_inter_state = True
+            display_rate = igst_rate if (igst_rate is not None and igst_rate > 0) else ((cgst_rate or 0.0) + (sgst_rate or 0.0))
+        elif item_cgst_amt > 0 or item_sgst_amt > 0:
+            is_item_inter_state = False
+            display_rate = ((cgst_rate or 0.0) + (sgst_rate or 0.0)) if ((cgst_rate or 0.0) + (sgst_rate or 0.0)) > 0 else (igst_rate or 0.0)
+        elif is_inter_state_order:
             is_item_inter_state = True
             display_rate = igst_rate if (igst_rate is not None and igst_rate > 0) else ((cgst_rate or 0.0) + (sgst_rate or 0.0))
         else:
@@ -498,7 +508,6 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
             else:
                 net_amt = item_total
                 item_tax_amt = 0.0
-            unit_display_price = round_curr(net_amt / item_qty) if item_qty > 0 else net_amt
         else:
             net_amt = item_charge
             persisted_tax = round_curr(getattr(item, 'tax_amount', 0.0) or 0.0)
@@ -507,7 +516,20 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
             else:
                 item_tax_amt = calc_gst_pct(net_amt, display_rate) if display_rate > 0.0 else 0.0
             item_total = round_curr(net_amt + item_tax_amt)
-            unit_display_price = raw_price
+
+        # Show original MRP basic unit price and basic discount so Unit price × Qty - Discount = Net Amount
+        prod_obj = getattr(item, 'variant', None) or getattr(item, 'product', None)
+        mrp_basic_unit = round_curr(float(getattr(prod_obj, 'dealer_price', 0.0) or 0.0)) if prod_obj else 0.0
+        if mrp_basic_unit <= 0.0 and prod_obj and getattr(prod_obj, 'mrp', None):
+            mrp_inc = float(prod_obj.mrp)
+            mrp_basic_unit = round_curr(mrp_inc / (1.0 + display_rate / 100.0)) if display_rate > 0.0 else round_curr(mrp_inc)
+
+        if mrp_basic_unit > 0.0 and round_curr(mrp_basic_unit * item_qty) > net_amt:
+            unit_display_price = mrp_basic_unit
+            display_discount = round_curr((mrp_basic_unit * item_qty) - net_amt)
+        else:
+            unit_display_price = round_curr(net_amt / item_qty) if item_qty > 0 else net_amt
+            display_discount = round_curr(item_discount / (1.0 + display_rate / 100.0)) if (is_tax_inclusive and display_rate > 0.0) else item_discount
 
         if is_item_inter_state:
             igst_amt = item_tax_amt
@@ -538,7 +560,7 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
             Paragraph(desc_html, style_td),
             Paragraph(f"₹{unit_display_price:.2f}", style_td_right),
             Paragraph(str(item_qty), style_td_center),
-            Paragraph(f"₹{item_discount:.2f}", style_td_right),
+            Paragraph(f"₹{display_discount:.2f}", style_td_right),
             Paragraph(f"₹{net_amt:.2f}", style_td_right),
             Paragraph(tax_rate_html, style_td_center),
             Paragraph(tax_type_html, style_td_center),
@@ -577,7 +599,96 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
     story.append(t_prod)
     story.append(Spacer(1, 10))
 
+    # --- INVOICE 1 SUMMARY & DEALER SIGNATURE (Product Invoice) ---
+    first_prod_label = order_items[0].product.name[:25] if order_items and getattr(order_items[0], 'product', None) else "Items"
     is_auction_order = bool(getattr(order, 'is_auction_order', False)) if order else False
+
+    if is_auction_order:
+        dep_applied_val = round_curr(getattr(order, 'deposit_applied', 0.0) or 0.0)
+        bal_paid_val = round_curr(max(0.0, total_prod_gross - dep_applied_val))
+        prod_summary_bullets = [
+            f"• Product ({first_prod_label}): ₹{total_prod_gross:.2f} (Taxable: ₹{total_prod_net:.2f} + GST: ₹{total_prod_tax:.2f})",
+            f"• Total Payable (incl. GST): ₹{total_prod_gross:.2f}",
+            f"• Deposit Applied: - ₹{dep_applied_val:.2f}",
+            f"• Balance Paid: ₹{bal_paid_val:.2f}",
+        ]
+    else:
+        prod_summary_bullets = [
+            f"• Sold By: {str(dealer_name).upper()}",
+            f"• Product ({first_prod_label}): ₹{total_prod_gross:.2f} (Basic: ₹{total_prod_net:.2f} + GST: ₹{total_prod_tax:.2f})",
+        ]
+
+    t_prod_summary = Table([
+        [
+            Paragraph("<b>Product Tax Invoice Summary (Dealer):</b><br/>" + "<br/>".join(prod_summary_bullets), style_normal),
+            Paragraph(
+                f"<b>Total Basic Amount:</b> ₹{total_prod_net:.2f}<br/>"
+                f"<b>Total Tax Amount:</b> ₹{total_prod_tax:.2f}<br/>"
+                f"<font size='10.5' color='#1E1B4B'><b>PRODUCT INVOICE TOTAL: ₹{total_prod_gross:.2f}</b></font>",
+                style_bold_right
+            )
+        ]
+    ], colWidths=[310, 237])
+    t_prod_summary.setStyle(TableStyle([
+        ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#1E1B4B')),
+        ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#F8FAFC')),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('TOPPADDING', (0, 0), (-1, -1), 6),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+        ('LEFTPADDING', (0, 0), (-1, -1), 8),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 8),
+    ]))
+    story.append(t_prod_summary)
+    story.append(Spacer(1, 8))
+
+    try:
+        prod_amt_words = num2words(total_prod_gross, lang='en_IN').capitalize() + " only"
+    except Exception:
+        prod_amt_words = f"Rupees {total_prod_gross:.2f} only"
+
+    sig_url = getattr(dealer, 'signature_image_url', None) if dealer else None
+    local_sig_path = _resolve_image_local_path(sig_url)
+    sig_cell_elements = [
+        Paragraph(f"<b>For {str(dealer_name).upper()}:</b>", style_bold_right),
+        Spacer(1, 4)
+    ]
+    if local_sig_path:
+        try:
+            sig_img = Image(local_sig_path, width=1.2*inch, height=0.4*inch)
+            sig_img.hAlign = 'RIGHT'
+            sig_table = Table([[sig_img]], colWidths=[255])
+            sig_table.setStyle(TableStyle([
+                ('ALIGN', (0, 0), (-1, -1), 'RIGHT'),
+                ('LEFTPADDING', (0, 0), (-1, -1), 0),
+                ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+                ('TOPPADDING', (0, 0), (-1, -1), 0),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
+            ]))
+            sig_cell_elements.append(sig_table)
+        except Exception:
+            sig_cell_elements.append(Spacer(1, 10))
+    else:
+        sig_cell_elements.append(Spacer(1, 10))
+    sig_cell_elements.append(Spacer(1, 4))
+    sig_cell_elements.append(Paragraph("<b>Authorized Signatory</b>", style_bold_right))
+
+    t_prod_sigbox = Table([[
+        [Paragraph("<b>Amount in Words:</b>", style_bold), Paragraph(f"<b>{prod_amt_words}</b>", style_bold)],
+        sig_cell_elements
+    ]], colWidths=[280, 267])
+    t_prod_sigbox.setStyle(TableStyle([
+        ('BOX', (0, 0), (-1, -1), 0.75, colors.black),
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('TOPPADDING', (0, 0), (-1, -1), 6),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+        ('LEFTPADDING', (0, 0), (0, 0), 6),
+        ('RIGHTPADDING', (-1, -1), (-1, -1), 6),
+    ]))
+    story.append(t_prod_sigbox)
+    story.append(Spacer(1, 4))
+    story.append(Paragraph("Whether tax is payable under reverse charge - No", style_normal))
+    story.append(Spacer(1, 8))
+
     mkt_net_amt = 0.0
     mkt_tax_amt = 0.0
     mkt_total_amt = 0.0
@@ -588,9 +699,48 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
     mktg_tax_amt = 0.0
     mktg_total_amt = 0.0
 
-    # SECTION 2: MARKETPLACE FEES (excluded for auction orders)
+    # =========================================================================
+    # INVOICE 2: PARTNER / PLATFORM TAX INVOICE (Marketplace & Shipping Services)
+    # =========================================================================
     if not is_auction_order:
-        story.append(Paragraph("<b>2. MARKETPLACE FEES</b>", style_section_title))
+        story.append(PageBreak())
+
+        p_name = getattr(partner, 'partner_name', None) or "MULTIKART PLATFORM"
+        p_addr = getattr(partner, 'address', None) or ""
+        p_city = getattr(partner, 'city', None) or ""
+        p_state = getattr(partner, 'state', None) or dealer_state_name or ""
+        p_pin = getattr(partner, 'pincode', None) or ""
+        p_gst = getattr(partner, 'tax_id', None) or "UNREGISTERED"
+
+        story.append(Table([[
+            Paragraph("<b>Tax Invoice — Platform & Logistics Services</b><br/><font size='8.5' face='Helvetica' color='#444'>(Original for Recipient — Invoice 2 of 2)</font>", style_title_center)
+        ]], colWidths=[547]))
+        story.append(Spacer(1, 4))
+        story.append(Table([[Paragraph(f"<b>{str(p_name).upper()}</b>", style_logo)]], colWidths=[547]))
+        story.append(Spacer(1, 4))
+
+        p_sold_by_html = (
+            f"<b>Sold By (Platform / Partner) :</b><br/>"
+            f"<b>{str(p_name).upper()}</b><br/>"
+            f"{p_addr + '<br/>' if p_addr else ''}"
+            f"{', '.join([x for x in [p_city, p_state, p_pin] if x])}<br/>"
+            f"IN<br/>"
+            f"<b>GSTIN:</b> {p_gst}"
+        )
+        t_p_addr = Table([[Paragraph(p_sold_by_html, style_normal), Paragraph(right_col_html, style_normal_right)]], colWidths=[260, 287])
+        t_p_addr.setStyle(TableStyle([('VALIGN', (0, 0), (-1, -1), 'TOP'), ('BOTTOMPADDING', (0, 0), (-1, -1), 6)]))
+        story.append(t_p_addr)
+        story.append(Spacer(1, 4))
+
+        t_p_meta = Table([[
+            Paragraph(meta_left, style_normal),
+            Paragraph(f"<b>Service Invoice Number:</b> {inv_num}-SVC<br/><b>Invoice Date:</b> {inv_dt}", style_normal_right)
+        ]], colWidths=[260, 287])
+        t_p_meta.setStyle(TableStyle([('VALIGN', (0, 0), (-1, -1), 'TOP'), ('BOTTOMPADDING', (0, 0), (-1, -1), 8)]))
+        story.append(t_p_meta)
+        story.append(Spacer(1, 6))
+
+        story.append(Paragraph("<b>1. MARKETPLACE FEES</b>", style_section_title))
         story.append(Spacer(1, 4))
         mkt_table_data = [make_table_header()]
 
@@ -683,7 +833,7 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
         story.append(Spacer(1, 10))
 
         # SECTION 3: SHIPPING SERVICES
-        story.append(Paragraph("<b>3. SHIPPING SERVICES</b>", style_section_title))
+        story.append(Paragraph("<b>2. SHIPPING SERVICES</b>", style_section_title))
         story.append(Spacer(1, 4))
         ship_table_data = [make_table_header()]
 
@@ -786,7 +936,7 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
     mktg_total_amt = 0.0
 
     if mktg_net_amt > 0:
-        story.append(Paragraph("<b>4. MARKETING SERVICES</b>", style_section_title))
+        story.append(Paragraph("<b>3. MARKETING SERVICES</b>", style_section_title))
         story.append(Spacer(1, 4))
         mktg_table_data = [make_table_header()]
         mktg_sac_code = marketing_sac or "998314"
@@ -856,105 +1006,65 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
         story.append(t_mktg)
         story.append(Spacer(1, 10))
 
-    grand_net = round_curr(total_prod_net + mkt_net_amt + ship_net_amt + mktg_net_amt)
-    grand_tax = round_curr(total_prod_tax + mkt_tax_amt + ship_tax_amt + mktg_tax_amt)
-    grand_total = round_curr(total_prod_gross + mkt_total_amt + ship_total_amt + mktg_total_amt)
+    svc_net = round_curr(mkt_net_amt + ship_net_amt + mktg_net_amt)
+    svc_tax = round_curr(mkt_tax_amt + ship_tax_amt + mktg_tax_amt)
+    svc_total = round_curr(mkt_total_amt + ship_total_amt + mktg_total_amt)
+    grand_total = round_curr(total_prod_gross + svc_total)
 
-    first_prod_label = order_items[0].product.name[:25] if order_items and getattr(order_items[0], 'product', None) else "Items"
-    if is_auction_order:
-        dep_applied_val = round_curr(getattr(order, 'deposit_applied', 0.0) or 0.0)
-        bal_paid_val = round_curr(max(0.0, grand_total - dep_applied_val))
-        summary_bullets = [
-            f"• Product ({first_prod_label}): ₹{total_prod_gross:.2f} (Taxable: ₹{total_prod_net:.2f} + GST: ₹{total_prod_tax:.2f})",
-            f"• Total Payable (incl. GST): ₹{grand_total:.2f}",
-            f"• Deposit Applied: - ₹{dep_applied_val:.2f}",
-            f"• Balance Paid: ₹{bal_paid_val:.2f}",
-        ]
-    else:
-        summary_bullets = [
-            f"• Product ({first_prod_label}): ₹{total_prod_gross:.2f} (Basic: ₹{total_prod_net:.2f} + GST: ₹{total_prod_tax:.2f})",
+    if not is_auction_order:
+        svc_bullets = [
             f"• Marketplace Fees: ₹{mkt_total_amt:.2f} (Basic: ₹{mkt_net_amt:.2f} + GST: ₹{mkt_tax_amt:.2f})",
             f"• Shipping Services: ₹{ship_total_amt:.2f} (Basic: ₹{ship_net_amt:.2f} + GST: ₹{ship_tax_amt:.2f})",
         ]
         if mktg_total_amt > 0:
-            summary_bullets.append(f"• Marketing Services: ₹{mktg_total_amt:.2f} (Basic: ₹{mktg_net_amt:.2f} + GST: ₹{mktg_tax_amt:.2f})")
+            svc_bullets.append(f"• Marketing Services: ₹{mktg_total_amt:.2f} (Basic: ₹{mktg_net_amt:.2f} + GST: ₹{mktg_tax_amt:.2f})")
+        svc_bullets.append(f"• Combined Order Total (Product + Services): ₹{grand_total:.2f}")
 
-    summary_left_html = "<b>GST-Exclusive Component Summary Breakdown:</b><br/>" + "<br/>".join(summary_bullets)
+        p_name_disp = getattr(partner, 'partner_name', None) or "MULTIKART PLATFORM"
+        t_svc_summary = Table([
+            [
+                Paragraph("<b>Service Tax Invoice Summary (Partner / Platform):</b><br/>" + "<br/>".join(svc_bullets), style_normal),
+                Paragraph(
+                    f"<b>Total Basic Amount:</b> ₹{svc_net:.2f}<br/>"
+                    f"<b>Total Tax Amount:</b> ₹{svc_tax:.2f}<br/>"
+                    f"<font size='10.5' color='#1E1B4B'><b>SERVICES INVOICE TOTAL: ₹{svc_total:.2f}</b></font>",
+                    style_bold_right
+                )
+            ]
+        ], colWidths=[310, 237])
+        t_svc_summary.setStyle(TableStyle([
+            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#1E1B4B')),
+            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#F8FAFC')),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('TOPPADDING', (0, 0), (-1, -1), 6),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+            ('LEFTPADDING', (0, 0), (-1, -1), 8),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 8),
+        ]))
+        story.append(t_svc_summary)
+        story.append(Spacer(1, 8))
 
-    summary_right_html = (
-        f"<b>Total Basic Amount:</b> ₹{grand_net:.2f}<br/>"
-        f"<b>Total Tax Amount:</b> ₹{grand_tax:.2f}<br/>"
-        f"<font size='10.5' color='#1E1B4B'><b>INVOICE GRAND TOTAL: ₹{grand_total:.2f}</b></font>"
-    )
-
-    t_summary = Table([
-        [
-            Paragraph(summary_left_html, style_normal),
-            Paragraph(summary_right_html, style_bold_right)
-        ]
-    ], colWidths=[310, 237])
-    t_summary.setStyle(TableStyle([
-        ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#1E1B4B')),
-        ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#F8FAFC')),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('TOPPADDING', (0, 0), (-1, -1), 6),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
-        ('LEFTPADDING', (0, 0), (-1, -1), 8),
-        ('RIGHTPADDING', (0, 0), (-1, -1), 8),
-    ]))
-    story.append(t_summary)
-    story.append(Spacer(1, 8))
-
-    try:
-        amt_words = num2words(grand_total, lang='en_IN').capitalize() + " only"
-    except Exception:
-        amt_words = f"Rupees {grand_total:.2f} only"
-
-    sig_url = getattr(dealer, 'signature_image_url', None) if dealer else None
-    local_sig_path = _resolve_image_local_path(sig_url)
-    sig_cell_elements = [
-        Paragraph(f"<b>For {str(dealer_name).upper()}:</b>", style_bold_right),
-        Spacer(1, 4)
-    ]
-    if local_sig_path:
         try:
-            sig_img = Image(local_sig_path, width=1.2*inch, height=0.4*inch)
-            sig_img.hAlign = 'RIGHT'
-            sig_table = Table([[sig_img]], colWidths=[255])
-            sig_table.setStyle(TableStyle([
-                ('ALIGN', (0, 0), (-1, -1), 'RIGHT'),
-                ('LEFTPADDING', (0, 0), (-1, -1), 0),
-                ('RIGHTPADDING', (0, 0), (-1, -1), 0),
-                ('TOPPADDING', (0, 0), (-1, -1), 0),
-                ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
-            ]))
-            sig_cell_elements.append(sig_table)
+            svc_amt_words = num2words(svc_total, lang='en_IN').capitalize() + " only"
         except Exception:
-            sig_cell_elements.append(Spacer(1, 10))
-    else:
-        sig_cell_elements.append(Spacer(1, 10))
-    sig_cell_elements.append(Spacer(1, 4))
-    sig_cell_elements.append(Paragraph("<b>Authorized Signatory</b>", style_bold_right))
+            svc_amt_words = f"Rupees {svc_total:.2f} only"
 
-    box_left = [
-        Paragraph("<b>Amount in Words:</b>", style_bold),
-        Paragraph(f"<b>{amt_words}</b>", style_bold)
-    ]
-
-    t_sigbox = Table([[box_left, sig_cell_elements]], colWidths=[280, 267])
-    t_sigbox.setStyle(TableStyle([
-        ('BOX', (0, 0), (-1, -1), 0.75, colors.black),
-        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-        ('TOPPADDING', (0, 0), (-1, -1), 6),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
-        ('LEFTPADDING', (0, 0), (0, 0), 6),
-        ('RIGHTPADDING', (-1, -1), (-1, -1), 6),
-    ]))
-    story.append(t_sigbox)
-    story.append(Spacer(1, 4))
-
-    story.append(Paragraph("Whether tax is payable under reverse charge - No", style_normal))
-    story.append(Spacer(1, 8))
+        t_svc_sigbox = Table([[
+            [Paragraph("<b>Amount in Words:</b>", style_bold), Paragraph(f"<b>{svc_amt_words}</b>", style_bold)],
+            [Paragraph(f"<b>For {str(p_name_disp).upper()}:</b>", style_bold_right), Spacer(1, 16), Paragraph("<b>Authorized Signatory</b>", style_bold_right)]
+        ]], colWidths=[280, 267])
+        t_svc_sigbox.setStyle(TableStyle([
+            ('BOX', (0, 0), (-1, -1), 0.75, colors.black),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+            ('TOPPADDING', (0, 0), (-1, -1), 6),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+            ('LEFTPADDING', (0, 0), (0, 0), 6),
+            ('RIGHTPADDING', (-1, -1), (-1, -1), 6),
+        ]))
+        story.append(t_svc_sigbox)
+        story.append(Spacer(1, 4))
+        story.append(Paragraph("Whether tax is payable under reverse charge - No", style_normal))
+        story.append(Spacer(1, 8))
 
     pay_method = getattr(order, 'payment_method', 'COD') or 'COD'
     tx_id = getattr(order, 'tracking_number', '') or f"TXN{order_num}"

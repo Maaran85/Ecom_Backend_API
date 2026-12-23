@@ -451,8 +451,15 @@ async def create_order(
         if product.dealer_id:
             dealer_subtotals[product.dealer_id] = total_amount
 
-        buyer_state = shipping_address.state_rel.state_code if (shipping_address and shipping_address.state_rel) else None
-        seller_state = product.dealer.state_code if product.dealer else None
+        buyer_state = (shipping_address.state_rel.state_code if (shipping_address and shipping_address.state_rel) else None)
+        seller_state = None
+        if product.dealer:
+            d_rel = product.dealer.__dict__.get("state_rel")
+            seller_state = getattr(product.dealer, "state_code", None) or (getattr(d_rel, "state_code", None) if d_rel else None)
+            if not seller_state and shipping_address and getattr(product.dealer, "state_id", None) and getattr(shipping_address, "state_id", None) == product.dealer.state_id:
+                seller_state = buyer_state
+        buyer_state = str(buyer_state).strip().upper() if buyer_state else None
+        seller_state = str(seller_state).strip().upper() if seller_state else None
 
         tax_res = await TaxService.calculate_item_tax(
             db=db,
@@ -621,8 +628,15 @@ async def create_order(
                         detail=f"Item '{product.name}' cannot be delivered to PIN code {shipping_address.pincode}. {serv_res.message}"
                     )
 
-            buyer_state = shipping_address.state_rel.state_code if (shipping_address and shipping_address.state_rel) else None
-            seller_state = product.dealer.state_code if product.dealer else None
+            buyer_state = (shipping_address.state_rel.state_code if (shipping_address and shipping_address.state_rel) else None)
+            seller_state = None
+            if product.dealer:
+                d_rel = product.dealer.__dict__.get("state_rel")
+                seller_state = getattr(product.dealer, "state_code", None) or (getattr(d_rel, "state_code", None) if d_rel else None)
+                if not seller_state and shipping_address and getattr(product.dealer, "state_id", None) and getattr(shipping_address, "state_id", None) == product.dealer.state_id:
+                    seller_state = buyer_state
+            buyer_state = str(buyer_state).strip().upper() if buyer_state else None
+            seller_state = str(seller_state).strip().upper() if seller_state else None
             
             cached_tax_cat = tax_categories_by_id.get(product.tax_category_id) if product.tax_category_id else None
             tax_res = await TaxService.calculate_item_tax(
@@ -1422,6 +1436,21 @@ async def download_order_invoice(
     if not authorized:
         raise HTTPException(status_code=403, detail="Not authorized to download this invoice")
 
+    # Enforce that customer order invoice is only generated once marked packed (or later) by the dealer
+    if not getattr(order, "is_auction_order", False):
+        packed_or_later = {
+            "packed", "ready_for_dispatch", "at_hub", "dispatched", "shipped",
+            "in_transit", "out_for_delivery", "delivered", "completed",
+            "return_requested", "return_approved", "returned", "exchange_requested", "exchanged",
+        }
+        order_st = str(getattr(order.status, "value", order.status) or "").lower()
+        item_statuses = [str(getattr(it.status, "value", it.status) or "").lower() for it in (order.items or [])]
+        if order_st not in packed_or_later and not any(st in packed_or_later for st in item_statuses):
+            raise HTTPException(
+                status_code=400,
+                detail="Invoice is generated only after the item is marked as packed by the dealer."
+            )
+
     dealer = None
     if order.items and order.items[0].product:
         dealer = order.items[0].product.dealer
@@ -1500,6 +1529,16 @@ async def download_order_invoice(
     except Exception as e:
         logger.warning(f"Error resolving SAC codes for invoice PDF: {e}")
 
+    partner_obj = None
+    try:
+        target_partner_id = getattr(order, 'partner_id', None) or (getattr(seller_obj, 'partner_id', None) if seller_obj else None)
+        if target_partner_id:
+            from models.partner import Partner as PartnerModel
+            p_res = await db.execute(select(PartnerModel).where(PartnerModel.id == target_partner_id))
+            partner_obj = p_res.scalar_one_or_none()
+    except Exception as e:
+        logger.warning(f"Error loading partner for invoice PDF: {e}")
+
     from services.invoice_pdf import generate_invoice_pdf
     pdf_buffer = generate_invoice_pdf(
         invoice=invoice,
@@ -1510,7 +1549,8 @@ async def download_order_invoice(
         shipping_address=ship_addr,
         marketplace_sac=mkt_sac,
         marketing_sac=mktg_sac,
-        logistics_sac=log_sac
+        logistics_sac=log_sac,
+        partner=partner_obj
     )
 
     pdf_bytes = pdf_buffer.getvalue()

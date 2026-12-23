@@ -993,16 +993,25 @@ async def approve_product(
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
     
+    from datetime import datetime
     product.is_approved = True
     product.approval_status = "APPROVED"
+    current_reasons = list(product.reject_reasons) if product.reject_reasons else []
+    current_reasons.append({
+        "date": datetime.utcnow().isoformat(),
+        "action": "APPROVED",
+        "reason": "Approved by Partner Admin",
+        "actor": current_user.full_name or current_user.email or "Partner Admin"
+    })
+    product.reject_reasons = current_reasons
     product_name = product.name
     product_id = product.id
 
-    # Cascade approval to child variants
+    # Cascade approval and activity log to child variants
     await db.execute(
         update(Product)
         .where(Product.parent_product_id == product.id)
-        .values(is_approved=True, approval_status="APPROVED")
+        .values(is_approved=True, approval_status="APPROVED", reject_reasons=product.reject_reasons)
     )
     
     await db.commit()
@@ -1011,7 +1020,8 @@ async def approve_product(
         "message": f"Product '{product_name}' approved successfully",
         "id": product_id,
         "approval_status": "APPROVED",
-        "is_approved": True
+        "is_approved": True,
+        "reject_reasons": product.reject_reasons
     }
 
 class RejectProductRequest(BaseModel):
@@ -1039,11 +1049,13 @@ async def reject_product(
     product.is_approved = False
     product.approval_status = "REJECTED"
     
-    # Track rejection reason
+    # Track rejection reason in activity log
     current_reasons = list(product.reject_reasons) if product.reject_reasons else []
     current_reasons.append({
         "date": datetime.utcnow().isoformat(),
-        "reason": reason_text
+        "action": "REJECTED",
+        "reason": reason_text,
+        "actor": current_user.full_name or current_user.email or "Partner Admin"
     })
     product.reject_reasons = current_reasons
 

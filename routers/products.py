@@ -1239,16 +1239,26 @@ async def update_product(
                     if orphan.sku:
                         orphan.sku = f"{orphan.sku}_del_{uuid.uuid4().hex[:8]}"
 
-    # If a dealer edits/rectifies a rejected or pending product, resubmit as PENDING for partner re-verification
+    # If a dealer edits/rectifies a rejected or pending product, resubmit as PENDING and record activity log
     if current_user.role not in [UserRole.ADMIN, UserRole.SUPER_ADMIN]:
         if db_product.approval_status == "REJECTED" or not db_product.is_approved:
+            from datetime import datetime
+            was_rejected = (db_product.approval_status == "REJECTED")
             db_product.approval_status = "PENDING"
             db_product.is_approved = False
+            current_log = list(db_product.reject_reasons) if db_product.reject_reasons else []
+            current_log.append({
+                "date": datetime.utcnow().isoformat(),
+                "action": "RESUBMITTED",
+                "reason": "Dealer rectified and resubmitted for approval" if was_rejected else "Dealer updated product (pending review)",
+                "actor": current_user.full_name or current_user.email or "Dealer",
+            })
+            db_product.reject_reasons = current_log
             from sqlalchemy import update as sa_update
             await db.execute(
                 sa_update(ProductModel)
                 .where(ProductModel.parent_product_id == db_product.id)
-                .values(approval_status="PENDING", is_approved=False)
+                .values(approval_status="PENDING", is_approved=False, reject_reasons=db_product.reject_reasons)
             )
 
     await db.commit()
@@ -1277,40 +1287,27 @@ async def delete_product(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user)
 ):
-    """Delete a product (Dealer of the product or Admin)"""
+    """Delete a product (Owning Dealer ONLY)"""
     result = await db.execute(select(ProductModel).where(ProductModel.id == product_id))
     db_product = result.scalar_one_or_none()
     
     if not db_product:
         raise HTTPException(status_code=404, detail="Product not found")
         
-    # Permission check
-    if current_user.role != UserRole.ADMIN and current_user.role != UserRole.SUPER_ADMIN:
-        partner_roles = [
-            UserRole.PARTNER_CATALOG_MANAGER,
-            UserRole.PARTNER_SUPPORT_MANAGER,
-            UserRole.PARTNER_BACKOFFICE,
-            UserRole.PARTNER_FINANCE_SPECIALIST,
-            UserRole.PARTNER_LOGISTICS_SPECIALIST,
-            UserRole.PARTNER_TECH_SUPPORT,
-            UserRole.PARTNER_HELPDESK_OPERATOR,
-            UserRole.PARTNER_HELPDESK_SUPERVISOR,
-        ]
-        is_dealer_user = current_user.role in [
-            UserRole.DEALER, UserRole.DEALER_MANAGER, UserRole.DEALER_INVENTORY, UserRole.DEALER_ORDERS, UserRole.DEALER_FINANCE
-        ]
-        is_partner_user = (current_user.role in partner_roles) or (current_user.partner_id is not None and not is_dealer_user)
-        if is_partner_user:
-            if not current_user.partner_id or db_product.partner_id != current_user.partner_id:
-                raise HTTPException(status_code=403, detail="Not authorized to delete this product")
-        else:
-            if current_user.dealer_id:
-                dealer_res = await db.execute(select(DealerModel).where(DealerModel.id == current_user.dealer_id))
-            else:
-                dealer_res = await db.execute(select(DealerModel).where(DealerModel.user_id == current_user.id))
-            dealer = dealer_res.scalar_one_or_none()
-            if not dealer or db_product.dealer_id != dealer.id:
-                raise HTTPException(status_code=403, detail="Not authorized to delete this product")
+    # Permission check: strictly only the owning Dealer can delete a product
+    is_dealer_user = current_user.role in [
+        UserRole.DEALER, UserRole.DEALER_MANAGER, UserRole.DEALER_INVENTORY, UserRole.DEALER_ORDERS, UserRole.DEALER_FINANCE
+    ]
+    if not is_dealer_user:
+        raise HTTPException(status_code=403, detail="Only the owning dealer can delete a product")
+
+    if current_user.dealer_id:
+        dealer_res = await db.execute(select(DealerModel).where(DealerModel.id == current_user.dealer_id))
+    else:
+        dealer_res = await db.execute(select(DealerModel).where(DealerModel.user_id == current_user.id))
+    dealer = dealer_res.scalar_one_or_none()
+    if not dealer or db_product.dealer_id != dealer.id:
+        raise HTTPException(status_code=403, detail="Not authorized to delete this product")
 
     # Check if ordered
     order_result = await db.execute(select(OrderItemModel).where(OrderItemModel.product_id == product_id))
