@@ -342,7 +342,7 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
     story.append(t_meta)
     story.append(Spacer(1, 6))
 
-    col_widths = [20, 50, 147, 43, 20, 43, 48, 38, 38, 48, 52]
+    col_widths = [22, 46, 117, 52, 24, 46, 56, 34, 34, 56, 60]
 
     def make_table_header():
         return [
@@ -571,6 +571,8 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
         ('LINEABOVE', (0, -1), (-1, -1), 0.75, colors.HexColor('#1E1B4B')),
         ('TOPPADDING', (0, 0), (-1, -1), 4),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+        ('LEFTPADDING', (0, 0), (-1, -1), 3),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 3),
     ]))
     story.append(t_prod)
     story.append(Spacer(1, 10))
@@ -973,6 +975,8 @@ def generate_invoice_pdf(invoice, dealer, order, order_items, billing_address, s
         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
         ('TOPPADDING', (0, 0), (-1, -1), 4),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+        ('LEFTPADDING', (0, 0), (-1, -1), 3),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 3),
         ('LEFTPADDING', (0, 0), (-1, -1), 4),
         ('RIGHTPADDING', (0, 0), (-1, -1), 4),
     ]))
